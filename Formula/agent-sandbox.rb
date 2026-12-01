@@ -14,8 +14,8 @@
 class AgentSandbox < Formula
   desc "Kernel-enforced filesystem isolation for AI coding agents on Linux"
   homepage "https://github.com/katosh/agent_sandbox"
-  url "https://github.com/katosh/agent_sandbox/releases/download/v0.17.4/agent-sandbox-0.17.4.tar.gz"
-  sha256 "273f7a7fe6f001d5f06a6f15ab615a9503dac9cc53a76160030ad6803ea266fe"
+  url "https://github.com/katosh/agent_sandbox/releases/download/v0.18.0/agent-sandbox-0.18.0.tar.gz"
+  sha256 "11da97bda4d5dfc72b7fb4c0470d4c9f9c6968ce1176ae0ecd688df8ef289aec"
   license "MIT"
 
   depends_on :linux
