@@ -23,7 +23,7 @@
       
       
       <link rel="icon" href="../assets/images/favicon.png">
-      <meta name="generator" content="mkdocs-1.6.1, mkdocs-material-9.8.1">
+      <meta name="generator" content="mkdocs-1.6.1, mkdocs-material-9.8.2">
     
     
       
@@ -1034,6 +1034,17 @@
     <span class="md-ellipsis">
       
         ENABLED_AGENTS
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#codex_inner_sandbox" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        CODEX_INNER_SANDBOX
       
     </span>
   </a>
@@ -2181,6 +2192,17 @@
 </li>
         
           <li class="md-nav__item">
+  <a href="#codex_inner_sandbox" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        CODEX_INNER_SANDBOX
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
   <a href="#suppress_agent_warnings" class="md-nav__link">
     <span class="md-ellipsis">
       
@@ -2537,6 +2559,12 @@
 <td>scalar</td>
 <td>no</td>
 <td><code>true</code></td>
+</tr>
+<tr>
+<td><a href="#codex_inner_sandbox"><code>CODEX_INNER_SANDBOX</code></a></td>
+<td>scalar</td>
+<td>no</td>
+<td><code>auto</code></td>
 </tr>
 <tr>
 <td><a href="#sandbox_quiet"><code>SANDBOX_QUIET</code></a></td>
@@ -3189,48 +3217,82 @@ Also <code>MOUNT_GUARD_INTERVAL</code> (whole seconds, default <code>5</code>) a
 </span><span id="__span-31-2"><a id="__codelineno-31-2" name="__codelineno-31-2" href="#__codelineno-31-2"></a><span class="nv">ENABLED_AGENTS</span><span class="o">=(</span><span class="s2">"claude"</span><span class="o">)</span><span class="w">              </span><span class="c1"># solo-claude profile</span>
 </span></code></pre></div>
 <p>Adding support for a new tool: drop in <code>agents/&lt;name&gt;/{config.conf,overlay.sh,agent.md}</code>, then add <code>"&lt;name&gt;"</code> to this list. See <code>agents/claude/config.conf</code> for the schema.</p>
+<h3 id="codex_inner_sandbox"><code>CODEX_INNER_SANDBOX</code><a class="headerlink" href="#codex_inner_sandbox" title="Permanent link">&para;</a></h3>
+<p><strong>Type</strong> scalar · <strong>Admin-enforced</strong> no · <strong>Default</strong> <code>auto</code> · <strong>Values</strong> <code>auto</code> | <code>landlock</code> | <code>off</code> | <code>keep</code></p>
+<p>Codex runs every command in a bubblewrap sandbox of its own. That sandbox cannot start inside agent-sandbox: bubblewrap needs <code>mount(2)</code> and <code>pivot_root(2)</code>, which the seccomp filter denies on purpose, and firejail blocks user namespaces. Without this setting every command Codex runs in its default modes fails with <code>bwrap: Failed to make / slave: Operation not permitted</code>. Nesting is not supported; instead the <code>codex</code> overlay edits the <strong>sandbox-private copy</strong> of <code>config.toml</code> (<code>~/.codex/sandbox-config/config.toml</code>). Your real <code>~/.codex/config.toml</code> is never touched.</p>
+<table>
+<thead>
+<tr>
+<th>Value</th>
+<th>What the overlay does</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>auto</code></td>
+<td><code>bwrap</code> or <code>firejail</code> backend on a kernel with Landlock (5.13+): <code>landlock</code>. Otherwise (no Landlock, or the <code>landlock</code> backend): <code>off</code>. Any other backend: <code>keep</code>.</td>
+</tr>
+<tr>
+<td><code>landlock</code></td>
+<td>Adds <code>[features] use_legacy_landlock = true</code>. Codex then uses its Landlock sandbox, which needs no <code>mount(2)</code>, so it keeps its own restrictions (for example no writes outside its working directory) on top of this sandbox.</td>
+</tr>
+<tr>
+<td><code>off</code></td>
+<td>Sets <code>sandbox_mode = "danger-full-access"</code> at the top level, and in every <code>[profiles.NAME]</code> table that sets its own <code>sandbox_mode</code> (a profile would win over the top level). Codex runs commands without a sandbox of its own.</td>
+</tr>
+<tr>
+<td><code>keep</code></td>
+<td>Leaves <code>config.toml</code> as you wrote it.</td>
+</tr>
+</tbody>
+</table>
+<p>With <code>off</code>, Codex's own restrictions stop applying: its network block, and the read-only <code>.git</code> and <code>.codex</code> inside its workspace. agent-sandbox's confinement (filesystem, credential masking, seccomp, network filter) is unchanged and was the only thing confining Codex's commands in practice, since Codex's own sandbox could not start. Your <code>approval_policy</code> is not touched. Measured with Codex 0.115: the <code>landlock</code> mode works under <code>bwrap</code> and <code>firejail</code>; under the <code>landlock</code> backend neither of Codex's modes can start commands, hence <code>off</code>.</p>
+<p>The private copy outlives a launch (it is kept while it is newer than your real file, because Codex rewrites it, for example for project trust decisions) and launches on other backends and hosts share it. So every edit is marked, and every launch first undoes the edits of earlier launches and then applies its own: an added key has a <code># agent-sandbox: ... (added)</code> comment above it, and a replaced value keeps its original text at the end of the line after <code># agent-sandbox-orig:</code>. A launch never inherits another launch's choice (a job on a node without Landlock does not leave <code>sandbox_mode</code> behind for your login node), <code>keep</code> restores the file exactly, and repeating a mode changes nothing. A <code>config.toml</code> the editor will not touch is left alone, with a warning that names the reason: a <code>sandbox_mode</code> value that spans several lines, a top-level <code>features</code> key that is not a <code>[features]</code> table, or a file that is not valid TOML. A <code>-c sandbox_mode=...</code> flag, or a project-level Codex config, still wins over this setting.</p>
+<div class="language-bash highlight"><pre><span></span><code><span id="__span-32-1"><a id="__codelineno-32-1" name="__codelineno-32-1" href="#__codelineno-32-1"></a><span class="nv">CODEX_INNER_SANDBOX</span><span class="o">=</span>keep<span class="w">    </span><span class="c1"># I know what I am doing: leave Codex's config alone</span>
+</span><span id="__span-32-2"><a id="__codelineno-32-2" name="__codelineno-32-2" href="#__codelineno-32-2"></a><span class="nv">CODEX_INNER_SANDBOX</span><span class="o">=</span>off<span class="w">     </span><span class="c1"># never use Codex's own sandbox</span>
+</span></code></pre></div>
 <h3 id="suppress_agent_warnings"><code>SUPPRESS_AGENT_WARNINGS</code><a class="headerlink" href="#suppress_agent_warnings" title="Permanent link">&para;</a></h3>
 <p><strong>Type</strong> array · <strong>Admin-enforced</strong> additive · <strong>Default</strong> <code>()</code></p>
 <p>Silence per-agent credential/path warnings emitted at startup. The sandbox checks each enabled agent profile and warns if the declared credentials/paths look unreachable (missing env vars <strong>and</strong> no writable auth directory). Useful when you intentionally isolate an agent (e.g. dropped <code>~/.claude</code> from <code>HOME_WRITABLE</code> to force a fresh login each session).</p>
-<div class="language-bash highlight"><pre><span></span><code><span id="__span-32-1"><a id="__codelineno-32-1" name="__codelineno-32-1" href="#__codelineno-32-1"></a><span class="nv">SUPPRESS_AGENT_WARNINGS</span><span class="o">=(</span><span class="s2">"claude"</span><span class="o">)</span><span class="w">     </span><span class="c1"># silence Claude only</span>
-</span><span id="__span-32-2"><a id="__codelineno-32-2" name="__codelineno-32-2" href="#__codelineno-32-2"></a><span class="nv">SUPPRESS_AGENT_WARNINGS</span><span class="o">=(</span><span class="s2">"all"</span><span class="o">)</span><span class="w">        </span><span class="c1"># silence every agent</span>
+<div class="language-bash highlight"><pre><span></span><code><span id="__span-33-1"><a id="__codelineno-33-1" name="__codelineno-33-1" href="#__codelineno-33-1"></a><span class="nv">SUPPRESS_AGENT_WARNINGS</span><span class="o">=(</span><span class="s2">"claude"</span><span class="o">)</span><span class="w">     </span><span class="c1"># silence Claude only</span>
+</span><span id="__span-33-2"><a id="__codelineno-33-2" name="__codelineno-33-2" href="#__codelineno-33-2"></a><span class="nv">SUPPRESS_AGENT_WARNINGS</span><span class="o">=(</span><span class="s2">"all"</span><span class="o">)</span><span class="w">        </span><span class="c1"># silence every agent</span>
 </span></code></pre></div>
 <hr />
 <h2 id="per-project-overrides-confd">Per-project overrides (<code>conf.d/</code>)<a class="headerlink" href="#per-project-overrides-confd" title="Permanent link">&para;</a></h2>
 <p>Different projects often need different data access. Drop files in <code>~/.config/agent-sandbox/conf.d/*.conf</code> to add mounts only when the project directory matches. Each file is sourced in lexical order <strong>after</strong> <code>sandbox.conf</code>, so use <code>+=</code> to append to the global arrays.</p>
-<div class="language-bash highlight"><pre><span></span><code><span id="__span-33-1"><a id="__codelineno-33-1" name="__codelineno-33-1" href="#__codelineno-33-1"></a><span class="c1"># conf.d/genomics.conf</span>
-</span><span id="__span-33-2"><a id="__codelineno-33-2" name="__codelineno-33-2" href="#__codelineno-33-2"></a><span class="o">[[</span><span class="w"> </span><span class="s2">"</span><span class="nv">$_PROJECT_DIR</span><span class="s2">"</span><span class="w"> </span><span class="o">==</span><span class="w"> </span>/fh/fast/mylab/genomics/*<span class="w"> </span><span class="o">]]</span><span class="w"> </span><span class="o">||</span><span class="w"> </span><span class="k">return</span><span class="w"> </span><span class="m">0</span>
-</span><span id="__span-33-3"><a id="__codelineno-33-3" name="__codelineno-33-3" href="#__codelineno-33-3"></a>
-</span><span id="__span-33-4"><a id="__codelineno-33-4" name="__codelineno-33-4" href="#__codelineno-33-4"></a><span class="nv">READONLY_MOUNTS</span><span class="o">+=(</span>
-</span><span id="__span-33-5"><a id="__codelineno-33-5" name="__codelineno-33-5" href="#__codelineno-33-5"></a><span class="w">    </span><span class="s2">"/fh/fast/shared/reference_genomes"</span>
-</span><span id="__span-33-6"><a id="__codelineno-33-6" name="__codelineno-33-6" href="#__codelineno-33-6"></a><span class="o">)</span>
-</span><span id="__span-33-7"><a id="__codelineno-33-7" name="__codelineno-33-7" href="#__codelineno-33-7"></a><span class="nv">EXTRA_WRITABLE_PATHS</span><span class="o">+=(</span>
-</span><span id="__span-33-8"><a id="__codelineno-33-8" name="__codelineno-33-8" href="#__codelineno-33-8"></a><span class="w">    </span><span class="s2">"/fh/scratch/delete30/mylab/pipeline-output"</span>
-</span><span id="__span-33-9"><a id="__codelineno-33-9" name="__codelineno-33-9" href="#__codelineno-33-9"></a><span class="o">)</span>
-</span><span id="__span-33-10"><a id="__codelineno-33-10" name="__codelineno-33-10" href="#__codelineno-33-10"></a><span class="nv">SANDBOX_ENV</span><span class="o">+=(</span>
-</span><span id="__span-33-11"><a id="__codelineno-33-11" name="__codelineno-33-11" href="#__codelineno-33-11"></a><span class="w">    </span><span class="s2">"MY_PIPELINE_REF=/fh/fast/shared/reference_genomes/hg38"</span>
-</span><span id="__span-33-12"><a id="__codelineno-33-12" name="__codelineno-33-12" href="#__codelineno-33-12"></a><span class="o">)</span>
+<div class="language-bash highlight"><pre><span></span><code><span id="__span-34-1"><a id="__codelineno-34-1" name="__codelineno-34-1" href="#__codelineno-34-1"></a><span class="c1"># conf.d/genomics.conf</span>
+</span><span id="__span-34-2"><a id="__codelineno-34-2" name="__codelineno-34-2" href="#__codelineno-34-2"></a><span class="o">[[</span><span class="w"> </span><span class="s2">"</span><span class="nv">$_PROJECT_DIR</span><span class="s2">"</span><span class="w"> </span><span class="o">==</span><span class="w"> </span>/fh/fast/mylab/genomics/*<span class="w"> </span><span class="o">]]</span><span class="w"> </span><span class="o">||</span><span class="w"> </span><span class="k">return</span><span class="w"> </span><span class="m">0</span>
+</span><span id="__span-34-3"><a id="__codelineno-34-3" name="__codelineno-34-3" href="#__codelineno-34-3"></a>
+</span><span id="__span-34-4"><a id="__codelineno-34-4" name="__codelineno-34-4" href="#__codelineno-34-4"></a><span class="nv">READONLY_MOUNTS</span><span class="o">+=(</span>
+</span><span id="__span-34-5"><a id="__codelineno-34-5" name="__codelineno-34-5" href="#__codelineno-34-5"></a><span class="w">    </span><span class="s2">"/fh/fast/shared/reference_genomes"</span>
+</span><span id="__span-34-6"><a id="__codelineno-34-6" name="__codelineno-34-6" href="#__codelineno-34-6"></a><span class="o">)</span>
+</span><span id="__span-34-7"><a id="__codelineno-34-7" name="__codelineno-34-7" href="#__codelineno-34-7"></a><span class="nv">EXTRA_WRITABLE_PATHS</span><span class="o">+=(</span>
+</span><span id="__span-34-8"><a id="__codelineno-34-8" name="__codelineno-34-8" href="#__codelineno-34-8"></a><span class="w">    </span><span class="s2">"/fh/scratch/delete30/mylab/pipeline-output"</span>
+</span><span id="__span-34-9"><a id="__codelineno-34-9" name="__codelineno-34-9" href="#__codelineno-34-9"></a><span class="o">)</span>
+</span><span id="__span-34-10"><a id="__codelineno-34-10" name="__codelineno-34-10" href="#__codelineno-34-10"></a><span class="nv">SANDBOX_ENV</span><span class="o">+=(</span>
+</span><span id="__span-34-11"><a id="__codelineno-34-11" name="__codelineno-34-11" href="#__codelineno-34-11"></a><span class="w">    </span><span class="s2">"MY_PIPELINE_REF=/fh/fast/shared/reference_genomes/hg38"</span>
+</span><span id="__span-34-12"><a id="__codelineno-34-12" name="__codelineno-34-12" href="#__codelineno-34-12"></a><span class="o">)</span>
 </span></code></pre></div>
 <p>The <code>_PROJECT_DIR</code> variable is set by the sandbox before sourcing conf.d files. Returning early when the project doesn't match keeps the file a no-op for unrelated projects.</p>
 <p>conf.d files are untrusted layers like <code>sandbox.conf</code>: admin enforcement is re-applied after them, and explicit launch overrides (<code>--backend</code>, the env vars listed under <a href="#how-config-is-loaded">How config is loaded</a>) still win over anything they set.</p>
 <p>See <code>conf.d/example.conf</code> in the install for a template.</p>
 <hr />
 <h2 id="common-customizations">Common customizations<a class="headerlink" href="#common-customizations" title="Permanent link">&para;</a></h2>
-<div class="language-bash highlight"><pre><span></span><code><span id="__span-34-1"><a id="__codelineno-34-1" name="__codelineno-34-1" href="#__codelineno-34-1"></a><span class="c1"># Add a read-only data directory</span>
-</span><span id="__span-34-2"><a id="__codelineno-34-2" name="__codelineno-34-2" href="#__codelineno-34-2"></a><span class="nv">READONLY_MOUNTS</span><span class="o">+=(</span><span class="s2">"/shared/other_lab/data"</span><span class="o">)</span>
-</span><span id="__span-34-3"><a id="__codelineno-34-3" name="__codelineno-34-3" href="#__codelineno-34-3"></a>
-</span><span id="__span-34-4"><a id="__codelineno-34-4" name="__codelineno-34-4" href="#__codelineno-34-4"></a><span class="c1"># Add a writable output directory beyond the project dir</span>
-</span><span id="__span-34-5"><a id="__codelineno-34-5" name="__codelineno-34-5" href="#__codelineno-34-5"></a><span class="nv">EXTRA_WRITABLE_PATHS</span><span class="o">=(</span><span class="s2">"/shared/scratch/agent-output"</span><span class="o">)</span>
-</span><span id="__span-34-6"><a id="__codelineno-34-6" name="__codelineno-34-6" href="#__codelineno-34-6"></a>
-</span><span id="__span-34-7"><a id="__codelineno-34-7" name="__codelineno-34-7" href="#__codelineno-34-7"></a><span class="c1"># Block a sensitive subdirectory inside an otherwise-visible mount</span>
-</span><span id="__span-34-8"><a id="__codelineno-34-8" name="__codelineno-34-8" href="#__codelineno-34-8"></a><span class="nv">EXTRA_BLOCKED_PATHS</span><span class="o">=(</span><span class="s2">"/shared/lab/clinical_restricted"</span><span class="o">)</span>
-</span><span id="__span-34-9"><a id="__codelineno-34-9" name="__codelineno-34-9" href="#__codelineno-34-9"></a>
-</span><span id="__span-34-10"><a id="__codelineno-34-10" name="__codelineno-34-10" href="#__codelineno-34-10"></a><span class="c1"># Allow GitHub CLI inside the sandbox</span>
-</span><span id="__span-34-11"><a id="__codelineno-34-11" name="__codelineno-34-11" href="#__codelineno-34-11"></a><span class="nv">HOME_READONLY</span><span class="o">+=(</span><span class="s2">".config/gh"</span><span class="o">)</span>
-</span><span id="__span-34-12"><a id="__codelineno-34-12" name="__codelineno-34-12" href="#__codelineno-34-12"></a><span class="nv">ALLOWED_ENV_VARS</span><span class="o">+=(</span><span class="s2">"GITHUB_TOKEN"</span><span class="w"> </span><span class="s2">"GH_TOKEN"</span><span class="o">)</span>
-</span><span id="__span-34-13"><a id="__codelineno-34-13" name="__codelineno-34-13" href="#__codelineno-34-13"></a>
-</span><span id="__span-34-14"><a id="__codelineno-34-14" name="__codelineno-34-14" href="#__codelineno-34-14"></a><span class="c1"># Open an extra device (audio + DRI render nodes)</span>
-</span><span id="__span-34-15"><a id="__codelineno-34-15" name="__codelineno-34-15" href="#__codelineno-34-15"></a><span class="nv">DEVICES</span><span class="o">+=(</span>/dev/snd<span class="w"> </span>/dev/dri/*<span class="o">)</span>
+<div class="language-bash highlight"><pre><span></span><code><span id="__span-35-1"><a id="__codelineno-35-1" name="__codelineno-35-1" href="#__codelineno-35-1"></a><span class="c1"># Add a read-only data directory</span>
+</span><span id="__span-35-2"><a id="__codelineno-35-2" name="__codelineno-35-2" href="#__codelineno-35-2"></a><span class="nv">READONLY_MOUNTS</span><span class="o">+=(</span><span class="s2">"/shared/other_lab/data"</span><span class="o">)</span>
+</span><span id="__span-35-3"><a id="__codelineno-35-3" name="__codelineno-35-3" href="#__codelineno-35-3"></a>
+</span><span id="__span-35-4"><a id="__codelineno-35-4" name="__codelineno-35-4" href="#__codelineno-35-4"></a><span class="c1"># Add a writable output directory beyond the project dir</span>
+</span><span id="__span-35-5"><a id="__codelineno-35-5" name="__codelineno-35-5" href="#__codelineno-35-5"></a><span class="nv">EXTRA_WRITABLE_PATHS</span><span class="o">=(</span><span class="s2">"/shared/scratch/agent-output"</span><span class="o">)</span>
+</span><span id="__span-35-6"><a id="__codelineno-35-6" name="__codelineno-35-6" href="#__codelineno-35-6"></a>
+</span><span id="__span-35-7"><a id="__codelineno-35-7" name="__codelineno-35-7" href="#__codelineno-35-7"></a><span class="c1"># Block a sensitive subdirectory inside an otherwise-visible mount</span>
+</span><span id="__span-35-8"><a id="__codelineno-35-8" name="__codelineno-35-8" href="#__codelineno-35-8"></a><span class="nv">EXTRA_BLOCKED_PATHS</span><span class="o">=(</span><span class="s2">"/shared/lab/clinical_restricted"</span><span class="o">)</span>
+</span><span id="__span-35-9"><a id="__codelineno-35-9" name="__codelineno-35-9" href="#__codelineno-35-9"></a>
+</span><span id="__span-35-10"><a id="__codelineno-35-10" name="__codelineno-35-10" href="#__codelineno-35-10"></a><span class="c1"># Allow GitHub CLI inside the sandbox</span>
+</span><span id="__span-35-11"><a id="__codelineno-35-11" name="__codelineno-35-11" href="#__codelineno-35-11"></a><span class="nv">HOME_READONLY</span><span class="o">+=(</span><span class="s2">".config/gh"</span><span class="o">)</span>
+</span><span id="__span-35-12"><a id="__codelineno-35-12" name="__codelineno-35-12" href="#__codelineno-35-12"></a><span class="nv">ALLOWED_ENV_VARS</span><span class="o">+=(</span><span class="s2">"GITHUB_TOKEN"</span><span class="w"> </span><span class="s2">"GH_TOKEN"</span><span class="o">)</span>
+</span><span id="__span-35-13"><a id="__codelineno-35-13" name="__codelineno-35-13" href="#__codelineno-35-13"></a>
+</span><span id="__span-35-14"><a id="__codelineno-35-14" name="__codelineno-35-14" href="#__codelineno-35-14"></a><span class="c1"># Open an extra device (audio + DRI render nodes)</span>
+</span><span id="__span-35-15"><a id="__codelineno-35-15" name="__codelineno-35-15" href="#__codelineno-35-15"></a><span class="nv">DEVICES</span><span class="o">+=(</span>/dev/snd<span class="w"> </span>/dev/dri/*<span class="o">)</span>
 </span></code></pre></div>
 <blockquote>
 <p><strong>SSH keys.</strong> <code>~/.ssh</code> is excluded from <code>HOME_READONLY</code> by default — the agent cannot see it. <strong>Do not add it.</strong> On HPC clusters with passwordless SSH between nodes, an agent with access to <code>~/.ssh</code> can SSH to localhost for an unsandboxed shell. If the agent needs git access, prefer <a href="https://docs.github.com/en/authentication/connecting-to-github-with-ssh/managing-deploy-keys">deploy keys</a> scoped to a single repo, or HTTPS with a fine-grained token (add the token var to <code>ALLOWED_ENV_VARS</code>).</p>

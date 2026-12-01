@@ -23,7 +23,7 @@
       
       
       <link rel="icon" href="../../assets/images/favicon.png">
-      <meta name="generator" content="mkdocs-1.6.1, mkdocs-material-9.8.1">
+      <meta name="generator" content="mkdocs-1.6.1, mkdocs-material-9.8.2">
     
     
       
@@ -620,6 +620,17 @@
     <ul class="md-nav__list" data-md-component="toc" data-md-scrollfix>
       
         <li class="md-nav__item">
+  <a href="#codex-and-its-own-sandbox" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Codex and its own sandbox
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
   <a href="#adding-support-for-a-new-agent" class="md-nav__link">
     <span class="md-ellipsis">
       
@@ -1039,6 +1050,17 @@
     <ul class="md-nav__list" data-md-component="toc" data-md-scrollfix>
       
         <li class="md-nav__item">
+  <a href="#codex-and-its-own-sandbox" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Codex and its own sandbox
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
   <a href="#adding-support-for-a-new-agent" class="md-nav__link">
     <span class="md-ellipsis">
       
@@ -1187,6 +1209,14 @@
 <p><strong>Agent API keys are allowed by default</strong> — <code>ALLOWED_ENV_VARS</code> in <code>sandbox.conf</code> includes <code>ANTHROPIC_API_KEY</code>, <code>OPENAI_API_KEY</code>, <code>CODEX_API_KEY</code>, and <code>GOOGLE_API_KEY</code> so agents that use env-var auth work on first launch. Comment out any entry to block that key.</p>
 <p><strong>Auth persists across sessions</strong> for enabled agents: their declared writable paths survive sandbox exit, and missing directories are auto-created before sandbox start so first-time in-sandbox auth works even if the agent has never been run outside.</p>
 <p><strong>Silencing warnings:</strong> set <code>SUPPRESS_AGENT_WARNINGS=("claude")</code> in <code>sandbox.conf</code> to silence one agent, or <code>SUPPRESS_AGENT_WARNINGS=("all")</code> to silence every agent.</p>
+<h3 id="codex-and-its-own-sandbox">Codex and its own sandbox<a class="headerlink" href="#codex-and-its-own-sandbox" title="Permanent link">&para;</a></h3>
+<p>Codex wraps every command in a bubblewrap sandbox of its own. That cannot work inside agent-sandbox (<code>bwrap: Failed to make / slave: Operation not permitted</code>): nested bubblewrap needs <code>mount(2)</code> and <code>pivot_root(2)</code>, and the seccomp filter denies the mount family on purpose. Loosening it for nesting would remove the layer that guards against user-namespace plus mount kernel bugs, and Codex's own sandbox adds little on top of this one, so nesting is not supported.</p>
+<p>Instead, the <code>codex</code> overlay edits the sandbox-private copy of <code>config.toml</code> (never your real one), controlled by <a href="../../configure/#codex_inner_sandbox"><code>CODEX_INNER_SANDBOX</code></a>:</p>
+<ul>
+<li><strong><code>landlock</code></strong> (the <code>auto</code> choice on <code>bwrap</code> and <code>firejail</code> when the kernel has Landlock, 5.13+) turns on <code>features.use_legacy_landlock</code>. Codex keeps its own sandbox, using Landlock, which needs no <code>mount(2)</code>.</li>
+<li><strong><code>off</code></strong> (the <code>auto</code> choice on older kernels and on the <code>landlock</code> backend) sets <code>sandbox_mode = "danger-full-access"</code>. Codex then runs commands without a sandbox of its own and relies on agent-sandbox, which is unchanged.</li>
+</ul>
+<p>If you see the <code>bwrap</code> error above, check that the <code>codex</code> agent is in <code>ENABLED_AGENTS</code> (the overlay only runs for enabled agents) and that <code>CODEX_INNER_SANDBOX</code> is not <code>keep</code>. A <code>-c sandbox_mode=...</code> flag you pass to <code>codex</code> yourself, or a project-level Codex config, overrides the overlay.</p>
 <h3 id="adding-support-for-a-new-agent">Adding support for a new agent<a class="headerlink" href="#adding-support-for-a-new-agent" title="Permanent link">&para;</a></h3>
 <p>To add a tool not on the list above, drop a profile into <code>agents/&lt;name&gt;/</code> and add <code>"&lt;name&gt;"</code> to <code>ENABLED_AGENTS</code>. The recipe:</p>
 <ol>
