@@ -280,7 +280,7 @@ backend_prepare() {
             # both sides means no path-rewriting inside the helper, and
             # late ordering restores the path through the surrounding
             # tmpfs masks.
-            _NETWORK_PROXY_DIR="$(mktemp -d "${TMPDIR:-/tmp}/agent-sandbox-proxy-XXXXXX")"
+            _NETWORK_PROXY_DIR="$(mktemp -d "${_LAUNCH_TMP:-${TMPDIR:-/tmp}}/agent-sandbox-proxy-XXXXXX")"
             chmod 700 "$_NETWORK_PROXY_DIR"
             # Standard proxy env vars. NO_PROXY exempts loopback (the
             # agent's own services, e.g. a Jupyter kernel it spawns)
@@ -416,7 +416,7 @@ backend_prepare() {
             done < <(_mail_block_target_paths)
 
             # (2) Symlink farm — bound below alongside the chaperon FIFO.
-            _MAIL_BLOCK_STUBS_DIR="$(mktemp -d "${TMPDIR:-/tmp}/agent-sandbox-mailblock-XXXXXX")"
+            _MAIL_BLOCK_STUBS_DIR="$(mktemp -d "${_LAUNCH_TMP:-${TMPDIR:-/tmp}}/agent-sandbox-mailblock-XXXXXX")"
             chmod 700 "$_MAIL_BLOCK_STUBS_DIR"
             local _mb_name
             for _mb_name in "${_MAIL_BLOCK_STUB_NAMES[@]}"; do
