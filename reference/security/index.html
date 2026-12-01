@@ -2343,7 +2343,7 @@ sandbox-circumvention attempt.</p>
 <tr>
 <td><strong>All</strong></td>
 <td>Chaperon temp files (wrapper scripts, original scripts) in <code>$TMPDIR</code> persist after SIGKILL since the cleanup trap cannot fire</td>
-<td>Stale files are named <code>chaperon-*</code> in <code>$TMPDIR</code>; periodic cleanup recommended on NFS-backed tmp</td>
+<td>Stale launch dirs are named <code>chaperon-*</code> (also <code>agent-sandbox-proxy-*</code>, <code>agent-sandbox-mailblock-*</code>) in <code>$TMPDIR/agent-sandbox-&lt;uid&gt;/</code>; the next launch of the same user removes those whose launcher is gone, and those of another host or PID namespace after 30 days. The chaperon's own transient <code>chaperon-out-*</code>, <code>chaperon-err-*</code> and <code>chaperon-wrapper-*</code> files stay directly in <code>$TMPDIR</code></td>
 </tr>
 <tr>
 <td><strong>Firejail</strong></td>
