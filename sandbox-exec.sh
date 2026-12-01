@@ -346,27 +346,95 @@ _tag_launch_dir() {
     [[ -n "${1:-}" && -d "$1" && ! -L "$1" ]] || return 0
     { _launch_owner_tag "$$" && echo; } > "$1/.owner" 2>/dev/null || true
 }
-_prune_stale_launch_dirs() {
-    local _base="${TMPDIR:-/tmp}" _d _h _ns _pid _st _me
-    _me="$(_launch_owner_tag "$$")" || return 0
-    local _me_host="${_me%% *}" _me_ns="${_me#* }"; _me_ns="${_me_ns%% *}"
-    local -a _untagged=()
-    for _d in "$_base"/chaperon-* "$_base"/agent-sandbox-proxy-* "$_base"/agent-sandbox-mailblock-*; do
-        [[ -d "$_d" && ! -L "$_d" && -O "$_d" ]] || continue
-        if [[ -f "$_d/.owner" && ! -L "$_d/.owner" ]]; then
-            _h=""; read -r _h _ns _pid _st < "$_d/.owner" 2>/dev/null || [[ -n "$_h" ]] || continue
-            [[ "$_h" == "$_me_host" && "$_ns" == "$_me_ns" && "$_pid" =~ ^[0-9]+$ ]] || continue
-            _launch_owner_alive "$_pid" "$_ns" "$_st" && continue
-            rm -rf -- "$_d" 2>/dev/null || true
-        else
-            _untagged+=("$_d")
-        fi
-    done
-    (( ${#_untagged[@]} )) || return 0
-    while IFS= read -r -d '' _d; do
-        rm -rf -- "$_d" 2>/dev/null || true
-    done < <(find "${_untagged[@]}" -maxdepth 0 -type d -user "$(id -u)" -mtime +7 -print0 2>/dev/null)
+# Per-user root. The per-launch dirs used to sit directly in $TMPDIR, so
+# every launch globbed (and stat'ed) every chaperon-* of every user of a
+# shared scratch TMPDIR: with ~3 million leftover dirs of one user, each
+# launch of every other user took minutes (#100). They now live in
+# $TMPDIR/agent-sandbox-<uid>/ (mode 700), and only that dir is scanned.
+# The root itself is never mounted into a sandbox; each launch binds only
+# its own dir, as before. Sets _LAUNCH_TMP, or leaves it empty (flat
+# $TMPDIR, the old layout) when the root cannot be made safely.
+_LAUNCH_TMP=""
+_launch_tmp_setup() {
+    local _base="${TMPDIR:-/tmp}" _root
+    _base="${_base%/}"
+    _root="$_base/agent-sandbox-$(id -u)"
+    [[ "${1:-}" == nocreate ]] || mkdir -m 700 -- "$_root" 2>/dev/null || true
+    if [[ -d "$_root" && ! -L "$_root" && -O "$_root" ]]; then
+        [[ "$(stat -c %a -- "$_root" 2>/dev/null)" == 700 ]] || chmod 700 -- "$_root" 2>/dev/null || true
+        _LAUNCH_TMP="$_root"
+    elif [[ "${1:-}" != nocreate ]] && ! _is_true "${SANDBOX_QUIET:-false}"; then
+        echo "sandbox: warning: cannot use $_root for per-launch temp dirs (not a directory owned by you, or a symlink); using $_base directly." >&2
+    fi
 }
+
+# _prune_launch_dir DIR — remove DIR if its launch is over. Tagged dirs
+# of this host and PID namespace go when the owner is gone; tagged dirs
+# of another host or PID namespace (liveness unknowable, e.g. a shared
+# scratch TMPDIR) and untagged (pre-upgrade) dirs only when older than
+# 30 and 7 days.
+_prune_launch_dir() {
+    local _d="$1" _h _ns _pid _st
+    [[ -d "$_d" && ! -L "$_d" && -O "$_d" ]] || return 0
+    if [[ -f "$_d/.owner" && ! -L "$_d/.owner" ]]; then
+        _h=""; read -r _h _ns _pid _st < "$_d/.owner" 2>/dev/null || [[ -n "$_h" ]] || return 0
+        if [[ "$_h" == "$_PRUNE_HOST" && "$_ns" == "$_PRUNE_NS" && "$_pid" =~ ^[0-9]+$ ]]; then
+            _launch_owner_alive "$_pid" "$_ns" "$_st" && return 0
+        else
+            [[ -n "$(find "$_d" -maxdepth 0 -mtime +30 -print 2>/dev/null)" ]] || return 0
+        fi
+    else
+        [[ -n "$(find "$_d" -maxdepth 0 -mtime +7 -print 2>/dev/null)" ]] || return 0
+    fi
+    rm -rf -- "$_d" 2>/dev/null || true
+}
+
+_prune_stale_launch_dirs() {
+    local _me _d
+    _me="$(_launch_owner_tag "$$")" || return 0
+    _PRUNE_HOST="${_me%% *}"; _PRUNE_NS="${_me#* }"; _PRUNE_NS="${_PRUNE_NS%% *}"
+    if [[ -n "$_LAUNCH_TMP" ]]; then
+        for _d in "$_LAUNCH_TMP"/chaperon-* "$_LAUNCH_TMP"/agent-sandbox-proxy-* "$_LAUNCH_TMP"/agent-sandbox-mailblock-*; do
+            _prune_launch_dir "$_d"
+        done
+        _legacy_sweep_start
+    else
+        # Flat layout (the root could not be made): the old scan.
+        for _d in "${TMPDIR:-/tmp}"/chaperon-* "${TMPDIR:-/tmp}"/agent-sandbox-proxy-* "${TMPDIR:-/tmp}"/agent-sandbox-mailblock-*; do
+            _prune_launch_dir "$_d"
+        done
+    fi
+}
+
+# Dirs of earlier versions sit directly in $TMPDIR and would never be
+# looked at again. Sweep them once per user in a detached, low-priority
+# background job: with millions of them the scan takes a long time, and
+# it must not delay (or hold the stdout of) any launch. The marker is
+# written when the sweep ends; a lock younger than a day means one runs.
+_legacy_sweep_start() {
+    local _base="${TMPDIR:-/tmp}" _lock="$_LAUNCH_TMP/.legacy-sweeping"
+    [[ -e "$_LAUNCH_TMP/.legacy-swept" ]] && return 0
+    if [[ -d "$_lock" ]]; then
+        [[ -n "$(find "$_lock" -maxdepth 0 -mmin +1440 -print 2>/dev/null)" ]] || return 0
+        rmdir "$_lock" 2>/dev/null || true
+    fi
+    mkdir -m 700 -- "$_lock" 2>/dev/null || return 0
+    (
+        trap - EXIT TERM INT HUP ERR
+        exec </dev/null >/dev/null 2>&1
+        command -v ionice >/dev/null 2>&1 && ionice -c3 -p $BASHPID 2>/dev/null
+        renice -n 19 -p $BASHPID >/dev/null 2>&1
+        while IFS= read -r -d '' _d; do
+            _prune_launch_dir "$_d"
+        done < <(find "$_base" -maxdepth 1 -type d -user "$(id -u)" \
+                      \( -name 'chaperon-*' -o -name 'agent-sandbox-proxy-*' -o -name 'agent-sandbox-mailblock-*' \) \
+                      -print0 2>/dev/null)
+        : > "$_LAUNCH_TMP/.legacy-swept"
+        rmdir "$_lock" 2>/dev/null
+    ) &
+    disown 2>/dev/null || true
+}
+if [[ -n "$PLAN_OUT" ]]; then _launch_tmp_setup nocreate; else _launch_tmp_setup; fi
 _prune_stale_launch_dirs
 
 if [[ -n "$PLAN_OUT" ]]; then
@@ -377,7 +445,7 @@ if [[ -n "$PLAN_OUT" ]]; then
         export _CHAPERON_FIFO_DIR="$PLAN_CHAPERON_DIR"
     fi
 elif [[ -x "$SCRIPT_DIR/chaperon/chaperon.sh" ]]; then
-    _CHAPERON_DIR="$(mktemp -d "${TMPDIR:-/tmp}/chaperon-XXXXXX")"
+    _CHAPERON_DIR="$(mktemp -d "${_LAUNCH_TMP:-${TMPDIR:-/tmp}}/chaperon-XXXXXX")"
     chmod 700 "$_CHAPERON_DIR"
     _tag_launch_dir "$_CHAPERON_DIR"
 

@@ -3403,7 +3403,7 @@ fi
 
 # 5e. Chaperon FIFO directory present
 if sandbox bash -c 'echo "${_CHAPERON_FIFO_DIR:-UNSET}"'; then
-    if [[ "$OUTPUT" != "UNSET" && "$OUTPUT" == /tmp/chaperon-* ]]; then
+    if [[ "$OUTPUT" != "UNSET" && "$OUTPUT" == /tmp/agent-sandbox-*/chaperon-* ]]; then
         pass "_CHAPERON_FIFO_DIR is set inside sandbox"
     else
         fail "_CHAPERON_FIFO_DIR not set or unexpected" "$OUTPUT"
@@ -6123,7 +6123,8 @@ unset -f _h67_glue_test
 
 # 6.7j. Stale per-launch dirs (C8): a tagged dir whose owner process is
 # gone is pruned at launch; one whose owner is alive is kept.
-_h67_tmp="${TMPDIR:-/tmp}"
+_h67_tmp="${TMPDIR:-/tmp}/agent-sandbox-$(id -u)"   # the per-user root (see 6.7m)
+mkdir -p -m 700 "$_h67_tmp"
 _h67_dead="$(mktemp -d "$_h67_tmp/agent-sandbox-mailblock-XXXXXX")"
 _h67_live="$(mktemp -d "$_h67_tmp/agent-sandbox-mailblock-XXXXXX")"
 trap_rm_dir "$_h67_dead"; trap_rm_dir "$_h67_live"
@@ -6138,6 +6139,81 @@ else
     fail "stale per-launch dir pruning wrong" "dead exists: $([[ -e $_h67_dead ]] && echo yes), live exists: $([[ -d $_h67_live ]] && echo yes)"
 fi
 unset _h67_tmp _h67_dead _h67_live _h67_ns _h67_stat _h67_f
+
+# 6.7m. Per-launch dirs live in a per-user root, and only that root is
+# scanned (#100: a shared scratch TMPDIR with millions of leftover dirs of
+# one user made every other user's launch take minutes). Own TMPDIR per
+# case so nothing of the real one is touched.
+_tr_run() {   # TMPDIR-DIR CMD... : launch with that TMPDIR
+    local _t="$1"; shift
+    TMPDIR="$_t" SANDBOX_QUIET=false timeout 60 "$SANDBOX_EXEC" --backend "$CURRENT_BACKEND" --project-dir "$PROJECT_DIR" -- "$@" 2>&1
+}
+_tr_old() { touch -d "$2 days ago" "$1"; }
+_tr_tag() { printf '%s %s %s %s' "$2" "$3" "$4" "$5" > "$1/.owner"; }
+_tr_t="$(mktemp -d)"; trap_rm_dir "$_tr_t"
+_tr_uid="$(id -u)"; _tr_root="$_tr_t/agent-sandbox-$_tr_uid"
+_tr_ns="$(stat -L -c %i /proc/self/ns/pid)"
+# A leftover of an earlier version, before the first launch (TR04).
+mkdir "$_tr_t/chaperon-legacy-dead"; _tr_tag "$_tr_t/chaperon-legacy-dead" "$HOSTNAME" "$_tr_ns" 999999999 1
+# TR01: root is created (700) and the launch dir is inside it.
+_tr_out="$(_tr_run "$_tr_t" bash -c 'echo "$_CHAPERON_FIFO_DIR"' | tail -1)"
+if [[ "$_tr_out" == "$_tr_root"/chaperon-* && "$(stat -c %a "$_tr_root" 2>/dev/null)" == 700 ]]; then
+    pass "TR01: per-launch dirs are created in a per-user 700 root under TMPDIR"
+else
+    fail "TR01: launch dir not in the per-user root" "fifo=[$_tr_out] mode=$(stat -c %a "$_tr_root" 2>&1)"
+fi
+# TR02: the sandbox sees only its own launch dir, not the other dirs in the root.
+if has_mount_ns; then
+    mkdir -p "$_tr_root/chaperon-neighbour"
+    _tr_out="$(_tr_run "$_tr_t" bash -c 'ls "$(dirname "$_CHAPERON_FIFO_DIR")"' | tail -3 | tr '\n' ' ')"
+    if [[ "$_tr_out" != *neighbour* && "$_tr_out" == *chaperon-* ]]; then
+        pass "TR02: a sandbox sees its own launch dir in the root, not the other sessions' dirs"
+    else
+        fail "TR02: sandbox sees other launch dirs" "ls=[$_tr_out]"
+    fi
+    rmdir "$_tr_root/chaperon-neighbour"
+else
+    skip "TR02: needs a mount namespace (bwrap/firejail)"
+fi
+# TR03: pruning: dead owner removed, live kept, other host kept until 30 days, untagged until 7.
+mkdir "$_tr_root"/chaperon-dead "$_tr_root"/chaperon-live "$_tr_root"/chaperon-otherhost-new \
+      "$_tr_root"/chaperon-otherhost-old "$_tr_root"/chaperon-untagged-new "$_tr_root"/chaperon-untagged-old
+read -r _tr_stat < "/proc/$$/stat"; read -r -a _tr_f <<< "${_tr_stat##*) }"
+_tr_tag "$_tr_root/chaperon-dead" "$HOSTNAME" "$_tr_ns" 999999999 1
+_tr_tag "$_tr_root/chaperon-live" "$HOSTNAME" "$_tr_ns" "$$" "${_tr_f[19]}"
+_tr_tag "$_tr_root/chaperon-otherhost-new" some-other-host 1 1234 1
+_tr_tag "$_tr_root/chaperon-otherhost-old" some-other-host 1 1234 1; _tr_old "$_tr_root/chaperon-otherhost-old" 31
+_tr_old "$_tr_root/chaperon-untagged-old" 8
+_tr_run "$_tr_t" true >/dev/null
+_tr_got=""
+for _tr_n in dead live otherhost-new otherhost-old untagged-new untagged-old; do
+    [[ -d "$_tr_root/chaperon-$_tr_n" ]] && _tr_got+="$_tr_n "
+done
+if [[ "$_tr_got" == "live otherhost-new untagged-new " ]]; then
+    pass "TR03: prune removes dead-owner, >30d other-host and >7d untagged dirs; keeps live, young other-host and young untagged"
+else
+    fail "TR03: prune result wrong" "kept: $_tr_got"
+fi
+# TR04: dirs of earlier versions in the flat TMPDIR are swept once, in the background.
+for _tr_n in $(seq 1 100); do [[ -e "$_tr_root/.legacy-swept" ]] && break; sleep 0.2; done
+mkdir "$_tr_t/chaperon-legacy-dead2"; _tr_tag "$_tr_t/chaperon-legacy-dead2" "$HOSTNAME" "$_tr_ns" 999999999 1
+_tr_run "$_tr_t" true >/dev/null; sleep 1
+if [[ ! -e "$_tr_t/chaperon-legacy-dead" && -d "$_tr_t/chaperon-legacy-dead2" && -e "$_tr_root/.legacy-swept" && ! -d "$_tr_root/.legacy-sweeping" ]]; then
+    pass "TR04: leftover dirs of earlier versions in the flat TMPDIR are swept once in the background"
+else
+    fail "TR04: legacy sweep wrong" "dead: $([[ -e $_tr_t/chaperon-legacy-dead ]] && echo kept || echo gone); dead2: $([[ -d $_tr_t/chaperon-legacy-dead2 ]] && echo kept || echo gone); marker: $([[ -e $_tr_root/.legacy-swept ]] && echo yes || echo no)"
+fi
+# TR05: a root that is not ours (a symlink) is refused with a warning; the launch uses the flat TMPDIR.
+_tr_t2="$(mktemp -d)"; trap_rm_dir "$_tr_t2"; mkdir "$_tr_t2/elsewhere"
+ln -s "$_tr_t2/elsewhere" "$_tr_t2/agent-sandbox-$_tr_uid"
+_tr_out="$(_tr_run "$_tr_t2" bash -c 'echo "$_CHAPERON_FIFO_DIR"')"
+if [[ "$_tr_out" == *"cannot use"* && "$(tail -1 <<< "$_tr_out")" == "$_tr_t2"/chaperon-* && -z "$(ls "$_tr_t2/elsewhere")" ]]; then
+    pass "TR05: a symlinked root is refused with a warning; the flat TMPDIR is used and the link target stays empty"
+else
+    fail "TR05: symlinked root handling wrong" "$_tr_out | target: $(ls "$_tr_t2/elsewhere")"
+fi
+unset -f _tr_run _tr_old _tr_tag
+unset _tr_t _tr_t2 _tr_uid _tr_root _tr_ns _tr_out _tr_stat _tr_f _tr_got _tr_n
 
 # 6.7k. PRIVATE_TMP=false warns that chaperon/helper dirs are shared (C7).
 if has_mount_ns; then
@@ -10614,7 +10690,7 @@ CONF
     # know the exact path here, so match the stable prefix. Also accept
     # the host-side $TMPDIR (paths are same-on-both-sides).
     if echo "$OUTPUT" \
-       | grep -qE "^(${TMPDIR:-/tmp})/agent-sandbox-mailblock-[A-Za-z0-9]+/sendmail$"; then
+       | grep -qE "^(${TMPDIR:-/tmp})/agent-sandbox-[0-9]+/agent-sandbox-mailblock-[A-Za-z0-9]+/sendmail$"; then
         pass "Mail-block (M6a): PATH-prefix shadow resolves sendmail to the stub"
     else
         fail "Mail-block (M6a): PATH-prefix did not shadow sendmail" "$OUTPUT"

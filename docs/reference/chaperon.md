@@ -179,7 +179,7 @@ Filenames include the hostname so that multiple sandboxes across machines sharin
 Each log file starts with a metadata header (host, PID, PPID, project dir, slurm scope, log level), followed by timestamped structured lines:
 
 ```
-2026-04-15T20:34:49Z [INFO] starting (pid=12345, ppid=12340, fifo=/tmp/chaperon-abc123)
+2026-04-15T20:34:49Z [INFO] starting (pid=12345, ppid=12340, fifo=/tmp/agent-sandbox-1000/chaperon-abc123)
 2026-04-15T20:34:50Z [INFO] request: sbatch args=[--partition=campus-new --mem=4G] cwd=/fh/fast/lab/project
 2026-04-15T20:34:50Z [INFO] request: sbatch script=247 bytes
 2026-04-15T20:34:50Z [DEBUG] handler sbatch exited 0
