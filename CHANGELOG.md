@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.18.0] - 2026-12-01
+
 ### Changed
 
 - **Per-launch temp dirs live in a per-user root, so a launch no longer scans other users' leftovers (#100).** The chaperon FIFO dir and the proxy and mail-block dirs used to sit directly in `$TMPDIR`, and every launch globbed and stat'ed every `chaperon-*` in it, including other users'. On a shared scratch `$TMPDIR` holding millions of leftover dirs of one user (from v0.13.1), every other user's launch took minutes and the VS Code extension timed out. They now go in `$TMPDIR/agent-sandbox-<uid>/` (mode 700); a launch scans only that. Each sandbox still gets only its own dir, never the root. Leftovers of earlier versions in the flat `$TMPDIR` are swept once per user by a detached, low-priority background job that never delays a launch. Dirs tagged by another host or PID namespace, which a shared `$TMPDIR` produces and which were never removed, are now pruned after 30 days (untagged ones after 7, as before). If the root cannot be made safely (a symlink, not yours) the launch warns and keeps the old flat layout. Inside the sandbox `_CHAPERON_FIFO_DIR` is now `$TMPDIR/agent-sandbox-<uid>/chaperon-XXXXXX`.
