@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.18.1] - 2026-12-11
+
 ### Fixed
 
 - **A restricted-`HOME` sandbox starts when there is no usable `XDG_RUNTIME_DIR` (#102).** Without one (typical on Slurm compute nodes), the live-session registry falls back to `${XDG_STATE_HOME:-~/.local/state}/agent-sandbox/sessions`. The bwrap backend mounted the empty tmpfs that hides it after `--remount-ro $HOME`, and bwrap cannot create the mount point on a read-only tmpfs, so every launch died with `bwrap: Can't mkdir parents for ~/.local/state/agent-sandbox/sessions: Read-only file system`. The mount point is now created before `HOME` is locked. The tmpfs masking is unchanged, so host session records stay hidden and `HOME` stays read-only. Reported and fixed by @jaescartin1.
