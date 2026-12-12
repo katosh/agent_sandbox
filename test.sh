@@ -8149,6 +8149,42 @@ if is_bwrap && command -v python3 >/dev/null 2>&1 && [[ -f "$SCRIPT_DIR/backends
         fail "LR05b: record of an ended session still listed" "$_lr_after"
     fi
 
+    # LR05c. Without XDG_RUNTIME_DIR, the session registry falls back
+    # to ~/.local/state. Its mount point must exist before restricted
+    # HOME is remounted read-only, and host records must remain hidden.
+    mkdir -p "$HOME/.cache"
+    _lr_t="$(mktemp -d "$HOME/.cache/agent-sandbox-test-lr05c.XXXXXX")"; trap_rm_dir "$_lr_t"
+    mkdir -m 700 "$_lr_t/home" "$_lr_t/project"
+    mkdir -p "$_lr_t/home/.local/state/agent-sandbox/sessions"
+    touch "$_lr_t/home/.local/state/agent-sandbox/sessions/host-marker"
+    printf 'HOME_ACCESS=restricted\nNETWORK_FILTER_MODE=open\n' > "$_lr_t/sandbox.conf"
+    printf 'ALLOWED_PROJECT_PARENTS=("%s")\n' "$_lr_t" >> "$_lr_t/sandbox.conf"
+    if _lr_out="$(
+        getent() {
+            if [[ "$1" == passwd && "$2" == "$(id -un)" ]]; then
+                echo "$(id -un):x:$(id -u):$(id -g)::$_SBX_FAKEHOME:/bin/bash"
+            else command getent "$@"; fi
+        }
+        export -f getent
+        env -u XDG_RUNTIME_DIR -u XDG_STATE_HOME \
+        _SBX_FAKEHOME="$_lr_t/home" HOME="$_lr_t/home" \
+        SANDBOX_CONF="$_lr_t/sandbox.conf" \
+        HOME_ACCESS=restricted NETWORK_FILTER_MODE=open \
+        timeout 30 "$SANDBOX_EXEC" --backend bwrap \
+        --project-dir "$_lr_t/project" -- bash -c '
+            d="$HOME/.local/state/agent-sandbox/sessions"
+            [[ "$HOME" == "$2" ]] &&
+            [[ -d "$d" && ! -e "$d/host-marker" ]] &&
+            ! touch "$HOME/write-test" &&
+            touch "$1/write-test"
+        ' _ "$_lr_t/project" "$_lr_t/home" 2>&1)" \
+        && [[ -f "$_lr_t/project/write-test" ]] \
+        && [[ -f "$_lr_t/home/.local/state/agent-sandbox/sessions/host-marker" ]]; then
+        pass "LR05c: restricted HOME works without XDG_RUNTIME_DIR and the session registry remains hidden"
+    else
+        fail "LR05c: restricted HOME session registry fallback" "$_lr_out"
+    fi
+
     # LR06. End to end: a running sandbox gets two directories added
     # writable by a config change and `reload`; one of them has a file open
     # for writing. Revoking both: the free one becomes read-only, the busy

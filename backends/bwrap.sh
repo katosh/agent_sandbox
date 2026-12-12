@@ -641,6 +641,12 @@ backend_prepare() {
     # Must come AFTER the BLOCKED_FILES loop above so the per-entry
     # /dev/null binds can ensure_file in the still-RW tmpfs.
     if [[ "${HOME_ACCESS:-restricted}" == "restricted" ]]; then
+        # Prepare the session registry mount point before locking HOME.
+        # Without XDG_RUNTIME_DIR, the registry may reside under HOME.
+        if [[ -n "${_SESS_BASE:-}" && -d "${_SESS_BASE:-}" && "$_SESS_BASE" == "$HOME/"* ]]; then
+            BWRAP_ARGS+=(--dir "$_SESS_BASE")
+        fi
+
         BWRAP_ARGS+=(--remount-ro "$HOME")
     fi
 
