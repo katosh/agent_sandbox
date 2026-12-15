@@ -7060,6 +7060,7 @@ _ml_out="$(
     mk farold "otherhost 1 123 456"        "31 days ago"
     mk untag  ""                           "3 days ago"
     mk untagold ""                         "31 days ago"
+    rm -f "$b/.pruned"   # earlier launches of this suite used this dir; the age sweep is hourly
     generate_filtered_passwd >/dev/null 2>&1 || { echo "generation failed"; exit 0; }
     [[ -f "$_FILTERED_PASSWD" && -f "$(dirname "$_FILTERED_PASSWD")/.owner" ]] || echo "new dir untagged"
     for d in live dead far farold untag untagold; do [[ -d "$b/l.$d" ]] && echo -n "$d " ; done
