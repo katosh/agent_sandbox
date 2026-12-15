@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Fixed
+
+- **Launch no longer forks one `find` per leftover passwd-filter directory (#104).** On an NFS `$HOME` shared by many nodes, `~/.config/agent-sandbox/.passwd-filter/` collects one `l.*` directory per node a job ran on (other hosts' directories are kept 30 days on purpose, #79), and `_prune_passwd_launch_dirs` forked a `find` for each of them on every launch: 41 of 67 s of a launch with about 370 directories on a loaded node. The 30-day sweep is now one `find` for all directories, and it runs at most once an hour (stamp `.passwd-filter/.pruned`). The rules are unchanged: a directory whose launcher is alive on this host is kept however old, and other hosts' and untagged directories go after 30 days. Reported by @Huangy57.
+
 ## [0.18.1] - 2026-12-11
 
 ### Fixed
