@@ -2817,11 +2817,32 @@ _passwd_owner_tag() {
 }
 
 _prune_passwd_launch_dirs() {
-    local _base="$1" _d _h _ns _pid _st _me _me_host _me_ns
+    local _base="$1" _d _n _h _ns _pid _st _me _me_host _me_ns
     _me="$(_passwd_owner_tag $$)" || _me=""
     read -r _me_host _me_ns _ <<< "$_me"
+
+    # Age sweep of other hosts' and untagged dirs (#104). On NFS those pile
+    # up (one per node a job landed on), so the sweep must not cost a fork
+    # per dir: one `find` lists every dir past 30 days, the loop below only
+    # looks names up. It is also rate-limited to once an hour (the stamp
+    # holds an epoch; a shared NFS stamp lets other hosts skip it too): a
+    # 30-day rule loses nothing by running hourly. The liveness pruning of
+    # this host's dirs is not rate-limited.
+    local -A _old=()
+    local _now _last="" _stamp="$_base/.pruned"
+    printf -v _now '%(%s)T' -1
+    [[ -f "$_stamp" && ! -L "$_stamp" ]] && read -r _last < "$_stamp" 2>/dev/null
+    if [[ ! "$_last" =~ ^[0-9]+$ ]] || (( _now - _last >= 3600 || _now < _last )); then
+        while IFS= read -r -d '' _d; do
+            _old["${_d##*/}"]=1
+        done < <(find "$_base" -mindepth 1 -maxdepth 1 -name 'l.*' \
+                      -mmin +43200 -print0 2>/dev/null)
+        printf '%s\n' "$_now" > "$_stamp" 2>/dev/null || true
+    fi
+
     for _d in "$_base"/l.*; do
         [[ -d "$_d" && ! -L "$_d" && -O "$_d" ]] || continue
+        _n="${_d##*/}"
         _h=""
         if [[ -f "$_d/.owner" && ! -L "$_d/.owner" ]]; then
             read -r _h _ns _pid _st < "$_d/.owner" 2>/dev/null || true
@@ -2831,7 +2852,7 @@ _prune_passwd_launch_dirs() {
             # Ours on this host: remove once the launcher is gone.
             [[ "$(_passwd_owner_tag "$_pid" 2>/dev/null)" == "$_h $_ns $_pid $_st" ]] && continue
             rm -rf -- "$_d" 2>/dev/null || true
-        elif [[ -n "$(find "$_d" -maxdepth 0 -mmin +43200 2>/dev/null)" ]]; then
+        elif [[ -n "${_old[$_n]:-}" ]]; then
             rm -rf -- "$_d" 2>/dev/null || true
         fi
     done
@@ -2845,8 +2866,8 @@ generate_filtered_passwd() {
 
     # Best-effort prune of stale per-launch dirs and pre-#79 shared files.
     _prune_passwd_launch_dirs "$base"
-    find "$base" -mindepth 1 -maxdepth 1 -type f -mmin +1440 \
-        -delete 2>/dev/null || true
+    find "$base" -mindepth 1 -maxdepth 1 -type f ! -name .pruned \
+        -mmin +1440 -delete 2>/dev/null || true
 
     local tmpdir
     tmpdir="$(mktemp -d "$base/l.XXXXXX")" || {

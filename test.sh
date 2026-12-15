@@ -7069,6 +7069,39 @@ if [[ "$_ml_out" == "live far untag " ]]; then
 else
     fail "ML07: per-launch passwd pruning" "kept: $_ml_out (want: live far untag)"
 fi
+# ML07b. The 30-day sweep of other hosts' and untagged dirs costs one
+# `find`, not one per dir (#104: ~370 leftover dirs on a shared NFS home
+# made the per-dir fork the largest cost of a launch), runs at most once an
+# hour, and still never removes a live launcher's dir, however old.
+_ml_out="$(
+    export _SANDBOX_LIB_NO_INIT=1
+    source "$SCRIPT_DIR/sandbox-lib.sh" 2>/dev/null
+    b="$_ml_tmp/h7b/.passwd-filter"; mkdir -p "$b"   # own base: the lib re-derives HOME
+    me="$(_passwd_owner_tag $$)"
+    mk() { mkdir -p "$b/l.$1"; [[ -n "$2" ]] && echo "$2" > "$b/l.$1/.owner"; touch -d "$3" "$b/l.$1"; }
+    for i in $(seq 1 60); do mk "far$i" "otherhost 1 $i 9" "3 days ago"; done
+    mk farold  "otherhost 1 123 456" "31 days ago"
+    mk liveold "$me"                 "40 days ago"
+    cnt="$_ml_tmp/h7b.finds"; : > "$cnt"
+    find() { echo x >> "$cnt"; command find "$@"; }
+    _prune_passwd_launch_dirs "$b"
+    echo "finds=$(wc -l < "$cnt" | tr -d ' ')"
+    for d in farold liveold far1 far60; do [[ -d "$b/l.$d" ]] && echo -n "$d " ; done; echo
+    # Within the hour: no second sweep, so a newly aged dir survives ...
+    mk farold2 "otherhost 1 124 456" "31 days ago"
+    : > "$cnt"; _prune_passwd_launch_dirs "$b"
+    echo "again finds=$(wc -l < "$cnt" | tr -d ' ') farold2=$([[ -d "$b/l.farold2" ]] && echo kept || echo gone)"
+    # ... and an hour later it goes.
+    echo $(( $(printf '%(%s)T' -1) - 3700 )) > "$b/.pruned"
+    _prune_passwd_launch_dirs "$b"
+    echo "later farold2=$([[ -d "$b/l.farold2" ]] && echo kept || echo gone)"
+)"
+_ml_want=$'finds=1\nliveold far1 far60 \nagain finds=0 farold2=kept\nlater farold2=gone'
+if [[ "$_ml_out" == "$_ml_want" ]]; then
+    pass "ML07b: the age sweep is one find, rate-limited to hourly; a live launcher's dir survives past 30 days"
+else
+    fail "ML07b: passwd prune cost/limits" "got: $_ml_out"
+fi
 # ML08-ML11. MOUNT_GUARD=repair puts lost protective mounts back in the
 # running sandbox (bwrap). The host detaches, while the sandbox runs, a
 # BLOCKED_FILES /dev/null mask (rename over the file), an
