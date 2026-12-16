@@ -631,6 +631,17 @@
 </li>
       
         <li class="md-nav__item">
+  <a href="#claude-code-and-its-own-sandbox" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Claude Code and its own sandbox
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
   <a href="#adding-support-for-a-new-agent" class="md-nav__link">
     <span class="md-ellipsis">
       
@@ -1061,6 +1072,17 @@
 </li>
       
         <li class="md-nav__item">
+  <a href="#claude-code-and-its-own-sandbox" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Claude Code and its own sandbox
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
   <a href="#adding-support-for-a-new-agent" class="md-nav__link">
     <span class="md-ellipsis">
       
@@ -1210,13 +1232,17 @@
 <p><strong>Auth persists across sessions</strong> for enabled agents: their declared writable paths survive sandbox exit, and missing directories are auto-created before sandbox start so first-time in-sandbox auth works even if the agent has never been run outside.</p>
 <p><strong>Silencing warnings:</strong> set <code>SUPPRESS_AGENT_WARNINGS=("claude")</code> in <code>sandbox.conf</code> to silence one agent, or <code>SUPPRESS_AGENT_WARNINGS=("all")</code> to silence every agent.</p>
 <h3 id="codex-and-its-own-sandbox">Codex and its own sandbox<a class="headerlink" href="#codex-and-its-own-sandbox" title="Permanent link">&para;</a></h3>
-<p>Codex wraps every command in a bubblewrap sandbox of its own. That cannot work inside agent-sandbox (<code>bwrap: Failed to make / slave: Operation not permitted</code>): nested bubblewrap needs <code>mount(2)</code> and <code>pivot_root(2)</code>, and the seccomp filter denies the mount family on purpose. Loosening it for nesting would remove the layer that guards against user-namespace plus mount kernel bugs, and Codex's own sandbox adds little on top of this one, so nesting is not supported.</p>
+<p>Codex wraps every command in a bubblewrap sandbox of its own. That cannot work inside agent-sandbox (<code>bwrap: Failed to make / slave: Operation not permitted</code>): nested bubblewrap needs <code>mount(2)</code> and <code>pivot_root(2)</code>, and the seccomp filter denies the mount family on purpose. Loosening it for nesting removes the layer that guards against user-namespace plus mount kernel bugs, and Codex's own sandbox adds little on top of this one, so nesting is off by default. It can be switched on (bwrap backend only) with <a href="../../configure/#allow_nested_sandbox"><code>ALLOW_NESTED_SANDBOX</code></a>; <code>CODEX_INNER_SANDBOX=auto</code> still prefers the Landlock mode, and <code>CODEX_INNER_SANDBOX=keep</code> lets Codex use its own bubblewrap sandbox once nesting is allowed.</p>
 <p>Instead, the <code>codex</code> overlay edits the sandbox-private copy of <code>config.toml</code> (never your real one), controlled by <a href="../../configure/#codex_inner_sandbox"><code>CODEX_INNER_SANDBOX</code></a>:</p>
 <ul>
 <li><strong><code>landlock</code></strong> (the <code>auto</code> choice on <code>bwrap</code> and <code>firejail</code> when the kernel has Landlock, 5.13+) turns on <code>features.use_legacy_landlock</code>. Codex keeps its own sandbox, using Landlock, which needs no <code>mount(2)</code>.</li>
 <li><strong><code>off</code></strong> (the <code>auto</code> choice on older kernels and on the <code>landlock</code> backend) sets <code>sandbox_mode = "danger-full-access"</code>. Codex then runs commands without a sandbox of its own and relies on agent-sandbox, which is unchanged.</li>
 </ul>
 <p>If you see the <code>bwrap</code> error above, check that the <code>codex</code> agent is in <code>ENABLED_AGENTS</code> (the overlay only runs for enabled agents) and that <code>CODEX_INNER_SANDBOX</code> is not <code>keep</code>. A <code>-c sandbox_mode=...</code> flag you pass to <code>codex</code> yourself, or a project-level Codex config, overrides the overlay.</p>
+<h3 id="claude-code-and-its-own-sandbox">Claude Code and its own sandbox<a class="headerlink" href="#claude-code-and-its-own-sandbox" title="Permanent link">&para;</a></h3>
+<p>Claude Code can run its Bash commands in a bubblewrap sandbox of its own (<code>sandbox.enabled</code>, for example set by <code>/sandbox</code>). That fails inside agent-sandbox with the same <code>bwrap: Failed to make / slave: Operation not permitted</code> (issue #103). With Claude Code's default <code>failIfUnavailable: false</code> the command that triggers it fails and the later ones run without Claude's sandbox.</p>
+<p>The <code>claude</code> overlay therefore sets <code>sandbox.enabled</code> to <code>false</code> in the sandbox-private merged <code>settings.json</code> (<code>~/.claude/sandbox-config/settings.json</code>; your real <code>~/.claude/settings.json</code> is never touched), controlled by <a href="../../configure/#claude_inner_sandbox"><code>CLAUDE_INNER_SANDBOX</code></a>: <code>auto</code> (the default) switches it off unless <a href="../../configure/#allow_nested_sandbox"><code>ALLOW_NESTED_SANDBOX</code></a> lets a nested bubblewrap start, <code>off</code> always, <code>keep</code> never. The copy is rebuilt on every launch.</p>
+<p>Two limits. A project's <code>.claude/settings.local.json</code> or <code>.claude/settings.json</code> that enables the sandbox (what <code>/sandbox</code> writes) wins over the user-scope merged copy, because Claude Code's precedence is managed &gt; command line &gt; local &gt; project &gt; user; set <code>"sandbox": {"enabled": false}</code> in that project file, or opt in to nesting. And <code>sandbox.enableWeakerNestedSandbox</code>, which Claude Code documents for unprivileged Docker, only avoids mounting a fresh <code>/proc</code> and does not change the seccomp denial. The "Claude Science" desktop app is a separate product with its own sandbox; Claude Code's documentation does not tie it to the <code>sandbox.*</code> settings, so it is not covered here.</p>
 <h3 id="adding-support-for-a-new-agent">Adding support for a new agent<a class="headerlink" href="#adding-support-for-a-new-agent" title="Permanent link">&para;</a></h3>
 <p>To add a tool not on the list above, drop a profile into <code>agents/&lt;name&gt;/</code> and add <code>"&lt;name&gt;"</code> to <code>ENABLED_AGENTS</code>. The recipe:</p>
 <ol>

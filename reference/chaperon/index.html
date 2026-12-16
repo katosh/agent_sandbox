@@ -890,6 +890,23 @@
     </span>
   </a>
   
+    <nav class="md-nav" aria-label="sbatch Handler">
+      <ul class="md-nav__list">
+        
+          <li class="md-nav__item">
+  <a href="#the-callers-sbatch_-input-environment" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        The caller's SBATCH_* input environment
+      
+    </span>
+  </a>
+  
+</li>
+        
+      </ul>
+    </nav>
+  
 </li>
         
           <li class="md-nav__item">
@@ -1807,6 +1824,23 @@
     </span>
   </a>
   
+    <nav class="md-nav" aria-label="sbatch Handler">
+      <ul class="md-nav__list">
+        
+          <li class="md-nav__item">
+  <a href="#the-callers-sbatch_-input-environment" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        The caller's SBATCH_* input environment
+      
+    </span>
+  </a>
+  
+</li>
+        
+      </ul>
+    </nav>
+  
 </li>
         
           <li class="md-nav__item">
@@ -2416,20 +2450,21 @@
 <li><strong>Age-based</strong>: Log files older than <code>CHAPERON_LOG_RETAIN_DAYS</code> are deleted.</li>
 <li><strong>Size-based</strong>: If total log size exceeds 50 MiB, the oldest files are removed first (the current session's log is never deleted).</li>
 </ol>
-<p>This prevents unbounded accumulation on shared NFS home directories even with many concurrent sandboxes across machines.</p>
+<p>This applies to both log locations: <code>$project_dir/.sandbox-state/chaperon/</code> (bwrap/firejail with a project directory) and <code>~/.local/state/agent-sandbox/chaperon/</code> (landlock, or no project directory). Only <code>*.log</code> files directly inside that directory are considered; <code>.sandbox-state/slurm-logs/</code> is never pruned. This prevents unbounded accumulation on shared NFS directories even with many concurrent sandboxes across machines. The FIFO-directory fallback log is removed with the FIFO directory at exit.</p>
 <h3 id="debugging-a-dead-chaperon">Debugging a Dead Chaperon<a class="headerlink" href="#debugging-a-dead-chaperon" title="Permanent link">&para;</a></h3>
 <p>When a chaperon dies unexpectedly, the log file persists (it is not in the ephemeral FIFO directory). To investigate:</p>
-<div class="language-bash highlight"><pre><span></span><code><span id="__span-7-1"><a id="__codelineno-7-1" name="__codelineno-7-1" href="#__codelineno-7-1"></a><span class="c1"># Find recent chaperon logs</span>
-</span><span id="__span-7-2"><a id="__codelineno-7-2" name="__codelineno-7-2" href="#__codelineno-7-2"></a>ls<span class="w"> </span>-lt<span class="w"> </span>~/.local/state/agent-sandbox/chaperon/
-</span><span id="__span-7-3"><a id="__codelineno-7-3" name="__codelineno-7-3" href="#__codelineno-7-3"></a>
-</span><span id="__span-7-4"><a id="__codelineno-7-4" name="__codelineno-7-4" href="#__codelineno-7-4"></a><span class="c1"># Check the last entries of a specific session</span>
-</span><span id="__span-7-5"><a id="__codelineno-7-5" name="__codelineno-7-5" href="#__codelineno-7-5"></a>tail<span class="w"> </span>-20<span class="w"> </span>~/.local/state/agent-sandbox/chaperon/&lt;hostname&gt;_&lt;pid&gt;_&lt;timestamp&gt;.log
-</span><span id="__span-7-6"><a id="__codelineno-7-6" name="__codelineno-7-6" href="#__codelineno-7-6"></a>
-</span><span id="__span-7-7"><a id="__codelineno-7-7" name="__codelineno-7-7" href="#__codelineno-7-7"></a><span class="c1"># Find all security denials across sessions</span>
-</span><span id="__span-7-8"><a id="__codelineno-7-8" name="__codelineno-7-8" href="#__codelineno-7-8"></a>grep<span class="w"> </span><span class="s1">'\[WARN\].*stderr:.*sandbox:'</span><span class="w"> </span>~/.local/state/agent-sandbox/chaperon/*.log
-</span><span id="__span-7-9"><a id="__codelineno-7-9" name="__codelineno-7-9" href="#__codelineno-7-9"></a>
-</span><span id="__span-7-10"><a id="__codelineno-7-10" name="__codelineno-7-10" href="#__codelineno-7-10"></a><span class="c1"># Find all denied commands</span>
-</span><span id="__span-7-11"><a id="__codelineno-7-11" name="__codelineno-7-11" href="#__codelineno-7-11"></a>grep<span class="w"> </span><span class="s1">'\[WARN\].*stderr:.*⚠'</span><span class="w"> </span>~/.local/state/agent-sandbox/chaperon/*.log
+<div class="language-bash highlight"><pre><span></span><code><span id="__span-7-1"><a id="__codelineno-7-1" name="__codelineno-7-1" href="#__codelineno-7-1"></a><span class="c1"># Find recent chaperon logs (on bwrap/firejail with a project dir they are</span>
+</span><span id="__span-7-2"><a id="__codelineno-7-2" name="__codelineno-7-2" href="#__codelineno-7-2"></a><span class="c1"># in &lt;project&gt;/.sandbox-state/chaperon/ instead)</span>
+</span><span id="__span-7-3"><a id="__codelineno-7-3" name="__codelineno-7-3" href="#__codelineno-7-3"></a>ls<span class="w"> </span>-lt<span class="w"> </span>~/.local/state/agent-sandbox/chaperon/
+</span><span id="__span-7-4"><a id="__codelineno-7-4" name="__codelineno-7-4" href="#__codelineno-7-4"></a>
+</span><span id="__span-7-5"><a id="__codelineno-7-5" name="__codelineno-7-5" href="#__codelineno-7-5"></a><span class="c1"># Check the last entries of a specific session</span>
+</span><span id="__span-7-6"><a id="__codelineno-7-6" name="__codelineno-7-6" href="#__codelineno-7-6"></a>tail<span class="w"> </span>-20<span class="w"> </span>~/.local/state/agent-sandbox/chaperon/&lt;hostname&gt;_&lt;pid&gt;_&lt;timestamp&gt;.log
+</span><span id="__span-7-7"><a id="__codelineno-7-7" name="__codelineno-7-7" href="#__codelineno-7-7"></a>
+</span><span id="__span-7-8"><a id="__codelineno-7-8" name="__codelineno-7-8" href="#__codelineno-7-8"></a><span class="c1"># Find all security denials across sessions</span>
+</span><span id="__span-7-9"><a id="__codelineno-7-9" name="__codelineno-7-9" href="#__codelineno-7-9"></a>grep<span class="w"> </span><span class="s1">'\[WARN\].*stderr:.*sandbox:'</span><span class="w"> </span>~/.local/state/agent-sandbox/chaperon/*.log
+</span><span id="__span-7-10"><a id="__codelineno-7-10" name="__codelineno-7-10" href="#__codelineno-7-10"></a>
+</span><span id="__span-7-11"><a id="__codelineno-7-11" name="__codelineno-7-11" href="#__codelineno-7-11"></a><span class="c1"># Find all denied commands</span>
+</span><span id="__span-7-12"><a id="__codelineno-7-12" name="__codelineno-7-12" href="#__codelineno-7-12"></a>grep<span class="w"> </span><span class="s1">'\[WARN\].*stderr:.*⚠'</span><span class="w"> </span>~/.local/state/agent-sandbox/chaperon/*.log
 </span></code></pre></div>
 <p>For deeper tracing, set <code>CHAPERON_LOG_LEVEL=debug</code> to capture handler success exit codes and submitted script content.</p>
 <h2 id="handler-dispatch">Handler Dispatch<a class="headerlink" href="#handler-dispatch" title="Permanent link">&para;</a></h2>
@@ -2444,6 +2479,53 @@
 <li><strong><code>--export</code> rewriting</strong>: <code>--export</code> (CLI, or the last <code>#SBATCH --export</code> directive when the CLI has none) is parsed and only <code>ALL</code>, <code>NONE</code>, <code>NIL</code> or a comma list of bare variable <strong>names</strong> is passed to Slurm. <code>NAME=VALUE</code> pairs are applied inside the sandbox instead (<code>/usr/bin/env NAME=VALUE &lt;interpreter&gt;</code> as the command handed to <code>sandbox-exec.sh</code>), so agent-chosen values never reach the host-side job environment. Names must match <code>^[A-Za-z_][A-Za-z0-9_]*$</code>; shell/loader/Slurm/sandbox control names (<code>BASH_ENV</code>, <code>ENV</code>, <code>BASH_FUNC_*</code>, <code>SHELLOPTS</code>, <code>BASHOPTS</code>, <code>PS4</code>, <code>LD_*</code>, <code>GCONV_PATH</code>, <code>PATH</code>, <code>SANDBOX_*</code>, <code>_SANDBOX*</code>, <code>_CHAPERON*</code>, <code>CHAPERON_*</code>, <code>REAL_*</code>, <code>SLURM_*</code>, <code>_PASSWD_SRC_FILE</code>, <code>_GROUP_SRC_FILE</code>, <code>BWRAP</code>, and every launcher config variable) are rejected.</li>
 <li><strong>Job wrapping</strong>: A self-contained wrapper is generated that runs the script inside <code>sandbox-exec.sh --project-dir $PROJECT_DIR</code>, and is submitted to the real sbatch. The wrapper runs on the compute node <strong>outside</strong> the sandbox, so it does not trust its environment: it starts with <code>#!/bin/bash -p</code> (no <code>BASH_ENV</code>/<code>ENV</code>, no imported functions), runs only builtins before the absolute-path <code>sandbox-exec.sh</code> exec (the script body is captured with <code>read</code>, not <code>cat</code>), and unsets launcher-config variables (<code>SANDBOX_CONF</code>, <code>HOME_ACCESS</code>, <code>BWRAP</code>, <code>PRIVATE_TMP</code>, <code>NETWORK_FILTER_MODE</code>, <code>_PASSWD_SRC_FILE</code>, …, <code>SANDBOX_*</code>, <code>REAL_*</code>, <code>BASH_ENV</code>, <code>ENV</code>) before it. The compute-node sandbox therefore resolves its settings from the config files, not from the job environment.</li>
 </ol>
+<h4 id="the-callers-sbatch_-input-environment">The caller's <code>SBATCH_*</code> input environment<a class="headerlink" href="#the-callers-sbatch_-input-environment" title="Permanent link">&para;</a></h4>
+<p>Real sbatch reads <code>SBATCH_PARTITION</code>, <code>SBATCH_CONSTRAINT</code>, ... from the environment of whoever runs it, and the real sbatch runs in the chaperon's <strong>host</strong> environment. Before this was handled, a variable set inside the sandbox never reached Slurm and the submit still returned 0, so the setting was lost silently (a controller job that exports <code>SBATCH_CONSTRAINT</code> for its children is the typical case).</p>
+<p>The in-sandbox <code>sbatch</code> stub now translates the recognised input variables into flags, and sends each as one ordinary <code>--flag=value</code> argument. The handler validates it exactly like a typed flag (whitelist, <code>--output</code>/<code>--error</code>/<code>--job-name</code> checks, scope), so this opens nothing a caller could not already do by typing the flag. The stub is untrusted either way; nothing here changes the protocol.</p>
+<p><strong>Precedence</strong> is Slurm's (sbatch man page, <em>Input environment variables</em>): command line, then environment, then <code>#SBATCH</code> directives. The translated flags are placed <em>before</em> the caller's own flags, and a variable is skipped when its flag is already on the command line (short forms included). <code>--mem</code>, <code>--mem-per-cpu</code> and <code>--mem-per-gpu</code> count as one family: a command-line member overrides the others from the environment. Flag-type variables are on for an empty value, <code>yes</code> or a non-zero number, as in Slurm. Variables are only read when a script or <code>--wrap</code> is submitted, not for <code>--help</code>/<code>--version</code>.</p>
+<table>
+<thead>
+<tr>
+<th>Variable</th>
+<th>Result</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>SBATCH_ACCOUNT</code>, <code>_ARRAY_INX</code>, <code>_CONSTRAINT</code>, <code>_CPUS_PER_GPU</code>, <code>_ERROR</code>, <code>_GPUS</code>, <code>_GPUS_PER_NODE</code>, <code>_GPUS_PER_TASK</code>, <code>_GRES</code>, <code>_JOB_NAME</code>, <code>_MEM_PER_CPU</code>, <code>_MEM_PER_GPU</code>, <code>_MEM_PER_NODE</code>, <code>_OUTPUT</code>, <code>_PARTITION</code>, <code>_QOS</code>, <code>_REQ_SWITCH</code>, <code>_RESERVATION</code>, <code>_SIGNAL</code>, <code>_THREADS_PER_CORE</code>, <code>_TIMELIMIT</code>, <code>_WAIT_ALL_NODES</code>, <code>_WCKEY</code></td>
+<td>forwarded as <code>--account=…</code>, <code>--array=…</code>, …, <code>--time=…</code> (an empty value is ignored)</td>
+</tr>
+<tr>
+<td><code>SBATCH_EXCLUSIVE</code>, <code>_NO_REQUEUE</code>, <code>_OVERCOMMIT</code>, <code>_REQUEUE</code>, <code>_WAIT</code></td>
+<td>forwarded as the bare flag when on; <code>SBATCH_EXCLUSIVE=user\|mcs\|topo</code> as <code>--exclusive=&lt;value&gt;</code></td>
+</tr>
+<tr>
+<td><code>SBATCH_DEBUG</code></td>
+<td><code>1</code> → <code>--verbose</code>, <code>2</code> → <code>--verbose --verbose</code></td>
+</tr>
+<tr>
+<td><code>SBATCH_CONTAINER</code>, <code>_CONTAINER_ID</code>, <code>_GET_USER_ENV</code></td>
+<td><strong>not forwarded, warns</strong>: the flags are denied (OCI containers and host-environment leaks bypass the sandbox)</td>
+</tr>
+<tr>
+<td><code>SBATCH_EXPORT</code></td>
+<td><strong>not forwarded, warns</strong>: <code>--export</code> is rewritten by the chaperon (see above); pass <code>--export=ALL,NAME=VALUE</code> explicitly</td>
+</tr>
+<tr>
+<td><code>SBATCH_WAIT4SWITCH</code></td>
+<td><strong>not forwarded, warns</strong>: pass <code>--switches=COUNT@TIME</code></td>
+</tr>
+<tr>
+<td>every other variable Slurm reads for a flag the sandbox does not allow (<code>SBATCH_GPU_BIND</code>, <code>_MEM_BIND</code>, <code>_CLUSTERS</code>, <code>_DISTRIBUTION</code>, <code>_PROFILE</code>, …)</td>
+<td><strong>not forwarded, warns by name</strong>, so a dropped setting is never silent</td>
+</tr>
+<tr>
+<td>anything else: names Slurm does not read, <code>SLURM_*</code> (including the job's own <code>SLURM_JOB_ID</code>, <code>SLURM_JOB_NAME</code>, …), sbatch's output variables <code>SBATCH_MEM_BIND_{LIST,PREFER,TYPE,VERBOSE}</code></td>
+<td>ignored, no warning</td>
+</tr>
+</tbody>
+</table>
+<p>If the handler refuses a value that came from the environment (for example <code>SBATCH_OUTPUT</code> pointing outside the project), the stub adds a line naming the flags that came from <code>SBATCH_*</code>, so it does not look like the caller typed them. The warnings go to stderr and the submit continues; unset the variable to silence one. One limit: the chaperon does not scrub its own environment, so a <code>SBATCH_*</code> variable that was already exported in the shell that <strong>launched</strong> the sandbox is also seen by the real sbatch directly (that part always worked). A value set or changed inside the sandbox now wins over it, but <code>unset SBATCH_X</code> inside the sandbox cannot remove a value inherited from the launching shell. The tables live at the top of <code>chaperon/stubs/sbatch</code>; a test keeps them consistent with <code>_SBATCH_ALLOWED_FLAGS</code>, so whitelisting a new flag forces a decision about its variable.</p>
 <h3 id="job-tagging-and-scoping-via-comment">Job Tagging and Scoping via <code>--comment</code><a class="headerlink" href="#job-tagging-and-scoping-via-comment" title="Permanent link">&para;</a></h3>
 <p>The chaperon needs to track which jobs belong to which sandbox session/project so that <code>squeue</code>, <code>scancel</code>, and other scoped handlers can filter appropriately. This is done by injecting a structured tag into Slurm's <code>--comment</code> field on every submitted job.</p>
 <p><strong>Why <code>--comment</code> and not <code>--job-name</code>?</strong> The <code>--job-name</code> (<code>-J</code>) field is user-visible, commonly set by workflows and scripts, and used for human identification (e.g., <code>alignment-step1</code>, <code>train-model</code>). Overwriting or prefixing it would break existing workflows that parse job names. The <code>--comment</code> field, by contrast, is rarely used in practice — it's a free-text metadata field that most users never set, and it doesn't appear in default <code>squeue</code> output. This makes it ideal for machine-readable tagging without interfering with user workflows.</p>

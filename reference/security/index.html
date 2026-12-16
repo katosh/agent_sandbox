@@ -899,6 +899,17 @@
 </li>
         
           <li class="md-nav__item">
+  <a href="#nested-sandboxes-opt-in" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Nested sandboxes (opt-in)
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
   <a href="#argument-filtered-ioctl-denials-bwrap" class="md-nav__link">
     <span class="md-ellipsis">
       
@@ -1360,6 +1371,17 @@
 </li>
         
           <li class="md-nav__item">
+  <a href="#nested-sandboxes-opt-in" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Nested sandboxes (opt-in)
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
   <a href="#argument-filtered-ioctl-denials-bwrap" class="md-nav__link">
     <span class="md-ellipsis">
       
@@ -1624,7 +1646,7 @@
 </tr>
 <tr>
 <td><code>mount</code>, <code>umount2</code>, <code>pivot_root</code></td>
-<td>Filesystem-namespace mutation. <code>CAP_SYS_ADMIN</code>-gated; not reachable from userns-only sandboxes.</td>
+<td>Filesystem-namespace mutation. <code>CAP_SYS_ADMIN</code>-gated; not reachable from userns-only sandboxes. Allowed only with the opt-in <a href="../../configure/#allow_nested_sandbox"><code>ALLOW_NESTED_SANDBOX</code></a> (bwrap), see <a href="#nested-sandboxes-opt-in">Nested sandboxes</a>.</td>
 </tr>
 <tr>
 <td><code>reboot</code></td>
@@ -1652,6 +1674,11 @@
 </tr>
 </tbody>
 </table>
+<h3 id="nested-sandboxes-opt-in">Nested sandboxes (opt-in)<a class="headerlink" href="#nested-sandboxes-opt-in" title="Permanent link">&para;</a></h3>
+<p>Programs that run their own bubblewrap sandbox (Claude Code's, Codex's) cannot start here by default: bubblewrap makes <code>/</code> a slave mount, mounts a tmpfs, <code>pivot_root</code>s into it and unmounts the old root, and the filter denies <code>mount</code>, <code>umount2</code> and <code>pivot_root</code>. <code>ALLOW_NESTED_SANDBOX=true</code> (bwrap backend, default <code>false</code>) removes exactly those three from the denylist. The measured need: bubblewrap 0.9.0 on Linux 6.8 starts with them allowed (<code>--unshare-user --unshare-pid --ro-bind / / --dev /dev --proc /proc --tmpfs /tmp</code>, also with <code>--unshare-net</code> and <code>--new-session --die-with-parent</code>) and fails with any one still denied. The new mount API stays denied.</p>
+<p><strong>What it opens.</strong> <code>mount(2)</code> becomes callable. It only does anything in a namespace the caller owns, so in practice the agent can create a user and mount namespace and mount the filesystem types an unprivileged namespace may (tmpfs, proc, devpts, bind mounts of what it can already see, overlayfs on kernels that allow it). <strong>The cost is kernel attack surface</strong>: bugs in those mount paths become reachable from the sandbox, which is the layer the denylist's defense-in-depth entry for <code>mount</code> existed to close. Nested user namespaces themselves were already allowed before, so this adds the mount side to them.</p>
+<p><strong>What it does not open.</strong> Verified on Ubuntu 24.04 (kernel 6.8, bubblewrap 0.9.0) from inside <code>unshare -Urm</code> with the option on, in <code>HOME_ACCESS</code> <code>tmpwrite</code>, <code>read</code> and <code>restricted</code>: of the 76 to 79 inherited mounts, none could be unmounted and none could be remounted read-write (the kernel locks mounts a less privileged namespace inherits); a <code>BLOCKED_FILES</code> entry stayed unreadable in all three, and an <code>EXTRA_BLOCKED_PATHS</code> directory in <code>tmpwrite</code> and <code>read</code> (in <code>restricted</code> that path is not mounted at all); a read-only <code>HOME</code> stayed read-only; the live session registry stayed invisible (the host held an entry during the run); <code>fsopen</code> still returned <code>EPERM</code>. The sandboxed process cannot enable the option: an environment variable is ignored, <code>conf.d</code> and <code>user.conf</code> are not writable from inside, and an admin <code>ALLOW_NESTED_SANDBOX=false</code> cannot be raised by a user config. The mount guard sees no change, because the nested mounts live in the child mount namespace. <code>test.sh</code> NS01 to NS07 cover these.</p>
+<p><strong>Why it is opt-in.</strong> A nested sandbox adds little confinement on top of this one (the agent is already confined by it), so the main reason to turn it on is compatibility with a tool that insists on its own sandbox. For Claude Code the alternative is <a href="../../configure/#claude_inner_sandbox"><code>CLAUDE_INNER_SANDBOX</code></a>, which switches Claude's own sandbox off and keeps the seccomp filter intact; prefer that unless you need Claude's own restrictions on top (for example its network proxy rules). <code>firejail</code> and <code>landlock</code> cannot nest.</p>
 <h3 id="argument-filtered-ioctl-denials-bwrap">Argument-filtered ioctl denials (bwrap)<a class="headerlink" href="#argument-filtered-ioctl-denials-bwrap" title="Permanent link">&para;</a></h3>
 <p>Two <code>ioctl()</code> requests are denied via argument inspection in the BPF program — the syscall itself is essential, but these specific commands are an unbounded escape primitive on hosts that don't disable them at the kernel.</p>
 <table>
@@ -2332,7 +2359,7 @@ sandbox-circumvention attempt.</p>
 </tr>
 <tr>
 <td><strong>All</strong></td>
-<td>Chaperon logs record requests with full arguments and handler denials. Logs are per-session files in <code>~/.local/state/agent-sandbox/chaperon/</code>, auto-pruned by age (<code>CHAPERON_LOG_RETAIN_DAYS</code>, default 7) and total size (50 MiB cap). Configure <code>CHAPERON_LOG_LEVEL</code> in <code>sandbox.conf</code> (<code>debug</code> for script content, <code>info</code> for requests and denials, <code>warn</code>/<code>error</code> for less). Filenames include hostname for NFS-safe uniqueness across machines</td>
+<td>Chaperon logs record requests with full arguments and handler denials. Logs are per-session files in <code>&lt;project&gt;/.sandbox-state/chaperon/</code> (bwrap/firejail) or <code>~/.local/state/agent-sandbox/chaperon/</code> (otherwise), auto-pruned by age (<code>CHAPERON_LOG_RETAIN_DAYS</code>, default 7) and total size (50 MiB cap). Configure <code>CHAPERON_LOG_LEVEL</code> in <code>sandbox.conf</code> (<code>debug</code> for script content, <code>info</code> for requests and denials, <code>warn</code>/<code>error</code> for less). Filenames include hostname for NFS-safe uniqueness across machines</td>
 <td>Review logs for denied access patterns. For system-level audit (file access, execve, network), see <a href="../../admin/hardening/">Admin Hardening §5</a> which requires dedicated agent accounts</td>
 </tr>
 <tr>
