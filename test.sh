@@ -5980,6 +5980,250 @@ else
     fail "#SBATCH option cluster / single-dash smuggling reaches Slurm"
 fi
 
+# 6.7s. The caller's SBATCH_* input environment (#88). Real sbatch reads
+# SBATCH_CONSTRAINT etc. from ITS environment, which is the chaperon's host
+# environment, so the caller's variables used to vanish while the submit
+# still returned 0. The stub now turns each recognised variable whose flag
+# is whitelisted into one `--flag=value` ARG (validated by the handler like
+# a typed flag); recognised-but-forbidden ones warn; names Slurm does not
+# read are ignored. Precedence is Slurm's: command line > environment >
+# #SBATCH directive. Only the argv is checked here, never real Slurm.
+_H88="$_H67_DIR/s88"; mkdir -p "$_H88"
+cp "$SCRIPT_DIR/chaperon/stubs/sbatch" "$_H88/sbatch"
+# The stand-in for the chaperon records the ARGs NUL-separated (a value may
+# contain a newline) and the script body.
+cat > "$_H88/_stub_lib.sh" <<'LIB'
+chaperon_call() {
+    printf '%s\0' "$@" > "$_REC_OUT.nul"
+    printf '%s' "${_CHAPERON_SCRIPT:-}" > "$_REC_OUT.script"
+    return "${_FAKE_RC:-0}"
+}
+LIB
+printf '#!/bin/bash\necho job\n' > "$_H88/job.sh"
+# Recorder for REAL_SBATCH that keeps NUL-separated argv.
+cat > "$_H88/recorder0" <<'REC'
+#!/bin/bash
+printf '%s\0' "$@" > "$_REC_OUT"
+_last="${!#}"
+[[ -f "$_last" ]] && cp "$_last" "$_REC_OUT.script"
+exit 0
+REC
+chmod +x "$_H88/recorder0"
+# _h88_run [VAR=value ...] -- <stub args>: run the stub in a scrubbed env;
+# sets _h88_args (what the stub sent, incl. the leading "sbatch"),
+# _h88_err (its stderr) and _h88_rc.
+_h88_run() {
+    local _e=() _a
+    while [[ "$1" != -- ]]; do _e+=("$1"); shift; done; shift
+    rm -f "$_H88/rec.nul"
+    _h88_err="$(cd "$_H88" && env -i PATH="$PATH" HOME="$_H88" _REC_OUT="$_H88/rec" \
+        ${_e[@]+"${_e[@]}"} bash ./sbatch "$@" 2>&1 >/dev/null)"
+    _h88_rc=$?
+    _h88_args=()
+    if [[ -f "$_H88/rec.nul" ]]; then
+        while IFS= read -r -d '' _a; do _h88_args+=("$_a"); done < "$_H88/rec.nul"
+    fi
+}
+_h88_join() { local IFS='|'; printf '%s' "$*"; }
+# Sorted join of the ARGs after the command word.
+_h88_set() { local IFS=$'\n'; printf '%s' "${*:2}" | LC_ALL=C sort | tr '\n' '|'; }
+
+# 6.7s-a. Recognised variables become flags, in script mode and --wrap mode;
+# with nothing set the argv is exactly what it always was.
+if (
+    set -u; _bad=0
+    _h88_run SBATCH_CONSTRAINT=gizmok SBATCH_PARTITION=campus SBATCH_TIMELIMIT=1:00:00 \
+        SBATCH_MEM_PER_NODE=4G SBATCH_ACCOUNT=lab -- job.sh
+    [[ "$(_h88_set "${_h88_args[@]}")" == "--account=lab|--constraint=gizmok|--mem=4G|--partition=campus|--time=1:00:00|" ]] \
+        || { echo "script mode: $(_h88_join "${_h88_args[@]}")"; _bad=1; }
+    _h88_run SBATCH_CONSTRAINT=gizmok -- --wrap 'echo hi'
+    [[ "$(_h88_join "${_h88_args[@]}")" == "sbatch|--constraint=gizmok" ]] \
+        || { echo "--wrap mode: $(_h88_join "${_h88_args[@]}")"; _bad=1; }
+    grep -qx 'echo hi' "$_H88/rec.script" || { echo "--wrap body lost"; _bad=1; }
+    _h88_run -- job.sh
+    [[ "$(_h88_join "${_h88_args[@]}")" == "sbatch" && -z "$_h88_err" ]] \
+        || { echo "no env: $(_h88_join "${_h88_args[@]}") err=[$_h88_err]"; _bad=1; }
+    # Script positional args (and a -p inside them) are not sbatch flags.
+    _h88_run SBATCH_PARTITION=campus -- job.sh -p foo
+    [[ "$(_h88_join "${_h88_args[@]}")" == "sbatch|--partition=campus" ]] \
+        || { echo "script args: $(_h88_join "${_h88_args[@]}")"; _bad=1; }
+    # --help / --version are passed through untouched, no env, no warnings.
+    _h88_run SBATCH_PARTITION=campus SBATCH_GPU_BIND=x -- --help
+    [[ "$(_h88_join "${_h88_args[@]}")" == "sbatch|--help" && -z "$_h88_err" ]] \
+        || { echo "--help: $(_h88_join "${_h88_args[@]}") err=[$_h88_err]"; _bad=1; }
+    exit $_bad
+); then
+    pass "sbatch stub: recognised SBATCH_* variables become validated --flag=value ARGs (script and --wrap); nothing set means an unchanged argv"
+else
+    fail "sbatch stub does not forward SBATCH_* input variables (#88)"
+fi
+
+# 6.7s-b. Precedence: a flag already on the command line wins (the variable
+# is skipped, short forms included), env flags come BEFORE the caller's own
+# so a later flag still overrides, and --mem/--mem-per-cpu/--mem-per-gpu
+# are one family.
+if (
+    set -u; _bad=0
+    _h88_run SBATCH_PARTITION=campus SBATCH_TIMELIMIT=1:00:00 SBATCH_QOS=low -- -p gpu --time=2:00 job.sh
+    [[ "$(_h88_join "${_h88_args[@]}")" == "sbatch|--qos=low|-p|gpu|--time=2:00" ]] \
+        || { echo "cli wins: $(_h88_join "${_h88_args[@]}")"; _bad=1; }
+    _h88_run SBATCH_MEM_PER_NODE=4G SBATCH_MEM_PER_CPU=1G SBATCH_ACCOUNT=lab -- --mem-per-gpu=2G job.sh
+    [[ "$(_h88_join "${_h88_args[@]}")" == "sbatch|--account=lab|--mem-per-gpu=2G" ]] \
+        || { echo "mem family: $(_h88_join "${_h88_args[@]}")"; _bad=1; }
+    # Without a command-line member, the env members all go (Slurm decides).
+    _h88_run SBATCH_MEM_PER_NODE=4G -- job.sh
+    [[ "$(_h88_join "${_h88_args[@]}")" == "sbatch|--mem=4G" ]] \
+        || { echo "mem alone: $(_h88_join "${_h88_args[@]}")"; _bad=1; }
+    exit $_bad
+); then
+    pass "sbatch stub: command-line flag beats SBATCH_* (short forms too, --mem family); env flags precede the caller's"
+else
+    fail "sbatch stub: SBATCH_* precedence over the command line is wrong"
+fi
+
+# 6.7s-c. Flag-type variables follow Slurm: on for empty / yes / non-zero.
+if (
+    set -u; _bad=0
+    _h88_run SBATCH_REQUEUE= SBATCH_OVERCOMMIT=yes SBATCH_WAIT=2 SBATCH_NO_REQUEUE=0 -- job.sh
+    [[ "$(_h88_set "${_h88_args[@]}")" == "--overcommit|--requeue|--wait|" ]] \
+        || { echo "on/off: $(_h88_join "${_h88_args[@]}")"; _bad=1; }
+    _h88_run SBATCH_OVERCOMMIT=no SBATCH_WAIT=false SBATCH_REQUEUE=0 -- job.sh
+    [[ "$(_h88_join "${_h88_args[@]}")" == "sbatch" ]] \
+        || { echo "all off: $(_h88_join "${_h88_args[@]}")"; _bad=1; }
+    _h88_run SBATCH_EXCLUSIVE=user SBATCH_DEBUG=2 -- job.sh
+    [[ "$(_h88_set "${_h88_args[@]}")" == "--exclusive=user|--verbose|--verbose|" ]] \
+        || { echo "exclusive/debug: $(_h88_join "${_h88_args[@]}")"; _bad=1; }
+    _h88_run SBATCH_EXCLUSIVE= -- job.sh
+    [[ "$(_h88_join "${_h88_args[@]}")" == "sbatch|--exclusive" ]] \
+        || { echo "exclusive empty: $(_h88_join "${_h88_args[@]}")"; _bad=1; }
+    exit $_bad
+); then
+    pass "sbatch stub: flag-type SBATCH_* variables are on for empty/yes/non-zero only (Slurm's rule); SBATCH_EXCLUSIVE=user, SBATCH_DEBUG=1|2"
+else
+    fail "sbatch stub: flag-type SBATCH_* variables mis-handled"
+fi
+
+# 6.7s-d. Recognised variables that cannot be forwarded warn by name and
+# never reach the chaperon; names Slurm does not read, job-side SLURM_*
+# variables and sbatch's own SBATCH_MEM_BIND_* OUTPUT variables are left
+# alone (a job submitting children must not trip over its parent's).
+if (
+    set -u; _bad=0
+    _h88_run SBATCH_EXPORT=ALL,FOO=1 SBATCH_CONTAINER=img SBATCH_GET_USER_ENV=1 SBATCH_GPU_BIND=closest \
+        SBATCH_WAIT4SWITCH=5 -- job.sh
+    [[ "$(_h88_join "${_h88_args[@]}")" == "sbatch" ]] \
+        || { echo "refused ones reached the chaperon: $(_h88_join "${_h88_args[@]}")"; _bad=1; }
+    for _v in SBATCH_EXPORT SBATCH_CONTAINER SBATCH_GET_USER_ENV SBATCH_GPU_BIND SBATCH_WAIT4SWITCH; do
+        [[ "$_h88_err" == *"$_v is set but not forwarded"* ]] || { echo "no warning for $_v: $_h88_err"; _bad=1; }
+    done
+    _h88_run SBATCH_FOO=1 SBATCH_MEM_BIND_TYPE=local SBATCH_MEM_BIND_LIST=0x1 SLURM_JOB_ID=123 \
+        SLURM_JOB_NAME=parent SLURM_CONF=/evil SLURM_SUBMIT_DIR=/x SLURM_MEM_PER_NODE=4096 \
+        SBATCH_PARTITION= -- job.sh
+    [[ "$(_h88_join "${_h88_args[@]}")" == "sbatch" && -z "$_h88_err" ]] \
+        || { echo "unrelated vars: args=$(_h88_join "${_h88_args[@]}") err=[$_h88_err]"; _bad=1; }
+    exit $_bad
+); then
+    pass "sbatch stub: recognised-but-forbidden SBATCH_* (EXPORT, CONTAINER, GET_USER_ENV, ...) warn and are not sent; unknown names, SLURM_* and SBATCH_MEM_BIND_* outputs are ignored"
+else
+    fail "sbatch stub: forbidden / unrelated SBATCH_* handling wrong"
+fi
+
+# 6.7s-e. A failed submit says which flags came from the environment.
+if (
+    set -u; _bad=0
+    _h88_run _FAKE_RC=3 SBATCH_OUTPUT=/x -- job.sh
+    [[ $_h88_rc -eq 3 && "$_h88_err" == *"came from your SBATCH_* environment: --output=/x"* ]] \
+        || { echo "rc=$_h88_rc err=[$_h88_err]"; _bad=1; }
+    _h88_run _FAKE_RC=3 -- job.sh
+    [[ $_h88_rc -eq 3 && -z "$_h88_err" ]] || { echo "no-env failure: rc=$_h88_rc err=[$_h88_err]"; _bad=1; }
+    exit $_bad
+); then
+    pass "sbatch stub: a failed submit names the flags that came from SBATCH_* and keeps the exit code"
+else
+    fail "sbatch stub: failure note / exit code wrong"
+fi
+
+# 6.7s-f. End to end through the REAL handler (stub argv -> REQ_ARGS ->
+# handle_sbatch -> recorded real-sbatch argv): forwarded flags reach
+# Slurm; values are one attached token each, so none can smuggle a flag;
+# the handler refuses env-sourced values the same way it refuses typed ones.
+if (
+    set -u; _bad=0
+    export _REC_OUT="$_H88/real.argv" REAL_SBATCH="$_H88/recorder0" SANDBOX_BACKEND=landlock
+    _proj="$_H88/proj"; mkdir -p "$_proj"
+    source "$SCRIPT_DIR/chaperon/handlers/sbatch.sh"
+    _h88_submit() {   # VAR=value ... : stub -> handler; fills _h88_real (argv)
+        _h88_run "$@" -- job.sh
+        REQ_ARGS=("${_h88_args[@]:1}"); REQ_CWD="$_proj"; REQ_SCRIPT="$(cat "$_H88/rec.script")"; REQ_SCRIPT_ARGS=()
+        rm -f "$_REC_OUT"; _h88_real=()
+        handle_sbatch "$_proj" /opt/sbx/sandbox-exec.sh >/dev/null 2>"$_H88/handler.err"; _h88_hrc=$?
+        if [[ -f "$_REC_OUT" ]]; then
+            while IFS= read -r -d '' _a; do _h88_real+=("$_a"); done < "$_REC_OUT"
+        fi
+    }
+    _h88_submit SBATCH_CONSTRAINT=gizmok SBATCH_PARTITION=campus SBATCH_TIMELIMIT=2:00:00
+    _w="${_h88_real[$(( ${#_h88_real[@]} - 1 ))]:-}"
+    [[ $_h88_hrc -eq 0 && "$(_h88_join "${_h88_real[@]}")" == *"--constraint=gizmok"* \
+       && "$(_h88_join "${_h88_real[@]}")" == *"--partition=campus"* && "$(_h88_join "${_h88_real[@]}")" == *"--time=2:00:00"* \
+       && "${_h88_real[$(( ${#_h88_real[@]} - 2 ))]}" == "--" ]] \
+        || { echo "forwarded flags missing: rc=$_h88_hrc $(_h88_join "${_h88_real[@]}")"; _bad=1; }
+    # Values that try to become flags stay inside their own token.
+    _h88_submit SBATCH_PARTITION=$'a\n--prolog=/evil' SBATCH_CONSTRAINT='--wrap=evil;x' SBATCH_ACCOUNT='-p evil' SBATCH_GRES='--uid=0'
+    for _t in "${_h88_real[@]}"; do
+        case "$_t" in
+            --partition=*|--constraint=*|--account=*|--gres=*|--comment=*|--|--export=*|--parsable) ;;
+            "$_H88"/*|/tmp/*|"${TMPDIR:-/tmp}"/*) ;;
+            *) echo "stray token reached sbatch: [$_t]"; _bad=1 ;;
+        esac
+    done
+    [[ "$(_h88_join "${_h88_real[@]}")" == *$'--partition=a\n--prolog=/evil'* ]] || { echo "value not kept whole"; _bad=1; }
+    # The handler refuses env-sourced values like typed ones.
+    _h88_submit SBATCH_OUTPUT=/etc/evil.out
+    [[ $_h88_hrc -ne 0 && ! -e "$_REC_OUT" ]] || { echo "SBATCH_OUTPUT outside the project accepted (rc=$_h88_hrc)"; _bad=1; }
+    _h88_submit SBATCH_JOB_NAME=a/b
+    [[ $_h88_hrc -ne 0 && ! -e "$_REC_OUT" ]] || { echo "SBATCH_JOB_NAME with / accepted (rc=$_h88_hrc)"; _bad=1; }
+    # A forbidden variable never submits anything extra.
+    _h88_submit SBATCH_CONTAINER=img SBATCH_EXPORT=ALL,BASH_ENV=/x
+    [[ "$(_h88_join "${_h88_real[@]}")" != *container* && "$(_h88_join "${_h88_real[@]}")" != *BASH_ENV* ]] \
+        || { echo "forbidden variable reached sbatch: $(_h88_join "${_h88_real[@]}")"; _bad=1; }
+    exit $_bad
+); then
+    pass "SBATCH_* end to end: whitelisted flags reach the real sbatch argv, injection values stay one token, bad --output/--job-name from env refused, forbidden ones never submitted"
+else
+    fail "SBATCH_* end-to-end forwarding or validation wrong"
+fi
+
+# 6.7s-g. The stub's tables cannot drift from the handler's whitelist: every
+# forwarded flag is allowed (value flags take a value, flag-type ones do not),
+# every not-forwarded one is NOT allowed (so whitelisting a flag later forces
+# a decision about its variable).
+if (
+    set -u; _bad=0
+    source "$SCRIPT_DIR/chaperon/handlers/_handler_lib.sh"
+    eval "$(sed -n '/^_STUB_ENV_VALUE=(/,/^)/p;/^_STUB_ENV_BOOL=(/,/^)/p;/^_STUB_ENV_UNLISTED=(/,/^)/p' "$SCRIPT_DIR/chaperon/stubs/sbatch")"
+    (( ${#_STUB_ENV_VALUE[@]} >= 20 && ${#_STUB_ENV_BOOL[@]} >= 5 && ${#_STUB_ENV_UNLISTED[@]} >= 20 )) \
+        || { echo "stub tables missing or truncated"; _bad=1; }
+    for _e in "${_STUB_ENV_VALUE[@]}"; do
+        read -r _v _f _s <<< "$_e"
+        _is_allowed_flag "$_f" || { echo "$_v -> $_f not on the whitelist"; _bad=1; }
+        _is_value_flag "$_f" || { echo "$_v -> $_f is not a value flag"; _bad=1; }
+    done
+    for _e in "${_STUB_ENV_BOOL[@]}"; do
+        read -r _v _f <<< "$_e"
+        _is_allowed_flag "$_f" || { echo "$_v -> $_f not on the whitelist"; _bad=1; }
+        _is_value_flag "$_f" && { echo "$_v -> $_f takes a value"; _bad=1; }
+    done
+    for _e in "${_STUB_ENV_UNLISTED[@]}"; do
+        read -r _v _f <<< "$_e"
+        _is_allowed_flag "$_f" && { echo "$_v -> $_f is now whitelisted but not forwarded"; _bad=1; }
+    done
+    exit $_bad
+); then
+    pass "sbatch stub SBATCH_* tables agree with _SBATCH_ALLOWED_FLAGS / _SBATCH_VALUE_FLAGS"
+else
+    fail "sbatch stub SBATCH_* tables drifted from the handler whitelist"
+fi
+
 # 6.7i. Running chaperon: handlers are loaded once at startup (C4) and
 # the logged cwd is escaped (C5). Uses a private copy of chaperon/ so
 # a handler file can be modified after startup; REAL_SINFO echoes argv.

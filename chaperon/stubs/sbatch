@@ -18,6 +18,177 @@ set -euo pipefail
 _STUB_DIR="$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")" && pwd)"
 source "$_STUB_DIR/_stub_lib.sh"
 
+# ── The caller's SBATCH_* input environment (#88) ─────────────────
+# Real sbatch reads SBATCH_ACCOUNT, SBATCH_CONSTRAINT, ... from the
+# environment of whoever runs it. The real sbatch runs in the chaperon's
+# host environment, so without this the caller's variables never reached
+# Slurm and the submit still succeeded (rc 0): the setting was lost silently.
+#
+# Every RECOGNISED input variable whose flag is on the handler's sbatch
+# whitelist is turned into ONE self-contained `--flag=value` argument and
+# sent as an ordinary ARG, so the handler validates it exactly like a flag
+# typed on the command line (whitelist, scope, --output/--error/--job-name
+# checks). Nothing new crosses the trust boundary: this stub is untrusted
+# anyway, and a caller can already send any of these flags itself.
+# Recognised variables whose flag is not allowed get a warning, never a
+# silent drop. Names Slurm does not read are left alone.
+#
+# Precedence is Slurm's: command line > environment > #SBATCH directives
+# (sbatch man page, INPUT ENVIRONMENT VARIABLES). The flags go BEFORE the
+# caller's own, so a later command-line flag still wins, and a variable is
+# skipped when its flag is already on the command line.
+# Keep the tables in sync with _SBATCH_ALLOWED_FLAGS in
+# handlers/_handler_lib.sh and the variable list in the sbatch man page.
+
+# VARIABLE FLAG [SHORT-LETTER]  (one value, sent as --flag=value)
+_STUB_ENV_VALUE=(
+    "SBATCH_ACCOUNT --account A"
+    "SBATCH_ARRAY_INX --array"
+    "SBATCH_CONSTRAINT --constraint"
+    "SBATCH_CPUS_PER_GPU --cpus-per-gpu"
+    "SBATCH_ERROR --error e"
+    "SBATCH_GPUS --gpus G"
+    "SBATCH_GPUS_PER_NODE --gpus-per-node"
+    "SBATCH_GPUS_PER_TASK --gpus-per-task"
+    "SBATCH_GRES --gres"
+    "SBATCH_JOB_NAME --job-name J"
+    "SBATCH_MEM_PER_CPU --mem-per-cpu"
+    "SBATCH_MEM_PER_GPU --mem-per-gpu"
+    "SBATCH_MEM_PER_NODE --mem"
+    "SBATCH_OUTPUT --output o"
+    "SBATCH_PARTITION --partition p"
+    "SBATCH_QOS --qos q"
+    "SBATCH_REQ_SWITCH --switches"
+    "SBATCH_RESERVATION --reservation"
+    "SBATCH_SIGNAL --signal"
+    "SBATCH_THREADS_PER_CORE --threads-per-core"
+    "SBATCH_TIMELIMIT --time t"
+    "SBATCH_WAIT_ALL_NODES --wait-all-nodes"
+    "SBATCH_WCKEY --wckey"
+)
+# VARIABLE FLAG  (on for empty / yes / a non-zero number, like Slurm)
+_STUB_ENV_BOOL=(
+    "SBATCH_EXCLUSIVE --exclusive"
+    "SBATCH_NO_REQUEUE --no-requeue"
+    "SBATCH_OVERCOMMIT --overcommit"
+    "SBATCH_REQUEUE --requeue"
+    "SBATCH_WAIT --wait"
+)
+# Recognised input variables that are NOT forwarded. REFUSED entries are
+# "VARIABLE|reason"; UNLISTED ones "VARIABLE FLAG" (the flag is simply not
+# on the sbatch whitelist). SBATCH_MEM_BIND_{LIST,PREFER,TYPE,VERBOSE} are
+# OUTPUT variables sbatch sets inside a job; only exact input names are read.
+_STUB_ENV_REFUSED=(
+    "SBATCH_CONTAINER|--container is denied inside the sandbox (OCI containers would bypass it)"
+    "SBATCH_CONTAINER_ID|--container-id is denied inside the sandbox (OCI containers would bypass it)"
+    "SBATCH_GET_USER_ENV|--get-user-env is denied inside the sandbox (it can leak the host environment)"
+    "SBATCH_WAIT4SWITCH|the maximum switch wait is not combined with SBATCH_REQ_SWITCH; pass --switches=COUNT@TIME explicitly"
+    "SBATCH_EXPORT|the chaperon rewrites --export, so pass --export=ALL,NAME=VALUE explicitly"
+)
+_STUB_ENV_UNLISTED=(
+    "SBATCH_ACCTG_FREQ --acctg-freq" "SBATCH_BATCH --batch"
+    "SBATCH_CLUSTERS --clusters" "SBATCH_CORE_SPEC --core-spec"
+    "SBATCH_DELAY_BOOT --delay-boot" "SBATCH_DISTRIBUTION --distribution"
+    "SBATCH_GPU_BIND --gpu-bind" "SBATCH_GPU_FREQ --gpu-freq"
+    "SBATCH_GRES_FLAGS --gres-flags" "SBATCH_HINT --hint"
+    "SBATCH_IGNORE_PBS --ignore-pbs" "SBATCH_INPUT --input"
+    "SBATCH_MEM_BIND --mem-bind" "SBATCH_NETWORK --network"
+    "SBATCH_NO_KILL --no-kill" "SBATCH_OPEN_MODE --open-mode"
+    "SBATCH_POWER --power" "SBATCH_PROFILE --profile"
+    "SBATCH_RELAY_IO --relay-io" "SBATCH_RUNTIME --runtime"
+    "SBATCH_SEGMENT_SIZE --segment" "SBATCH_SPREAD_JOB --spread-job"
+    "SBATCH_THREAD_SPEC --thread-spec" "SBATCH_TRES_BIND --tres-bind"
+    "SBATCH_TRES_PER_TASK --tres-per-task" "SBATCH_USE_MIN_NODES --use-min-nodes"
+    "SBATCH_BURST_BUFFER --bb"
+)
+
+ENV_ARGS=()
+
+# _env_on VALUE — Slurm's rule for flag variables: enabled by an empty
+# value, "yes" or a non-zero number (atoi: the leading integer decides).
+_env_on() {
+    local _v="${1,,}"
+    [[ -z "$_v" || "$_v" == yes ]] && return 0
+    [[ "$_v" =~ ^[+-]?([0-9]+) ]] && (( 10#${BASH_REMATCH[1]} != 0 ))
+}
+
+# _env_cli_sets LONG [SHORT-LETTER] TOKENS... — the caller's own flags
+# (the tokens before the script file) already set this option.
+_env_cli_sets() {
+    local _l="$1" _s="$2" _t
+    shift 2
+    for _t in "$@"; do
+        case "$_t" in
+            "$_l"|"$_l"=*) return 0 ;;
+            --*) ;;
+            -*) [[ -n "$_s" && "$_t" == "-$_s"* ]] && return 0 ;;
+        esac
+    done
+    return 1
+}
+
+# _sbatch_env_args TOKENS... — fill ENV_ARGS from the SBATCH_* environment
+# (TOKENS are the caller's own flags, to detect what is already set) and
+# warn about recognised variables that cannot be forwarded.
+_sbatch_env_args() {
+    local _e _var _flag _short _hint _val _mem=false
+    ENV_ARGS=()
+    # Slurm treats --mem, --mem-per-cpu and --mem-per-gpu as one family: a
+    # command-line member overrides the others from the environment too.
+    if _env_cli_sets --mem "" "$@" || _env_cli_sets --mem-per-cpu "" "$@" \
+       || _env_cli_sets --mem-per-gpu "" "$@"; then
+        _mem=true
+    fi
+    for _e in "${_STUB_ENV_VALUE[@]}"; do
+        read -r _var _flag _short <<< "$_e"
+        [[ "${!_var+set}" == set ]] || continue
+        _val="${!_var}"
+        [[ -n "$_val" ]] || continue
+        case "$_flag" in --mem|--mem-per-cpu|--mem-per-gpu) "$_mem" && continue ;; esac
+        _env_cli_sets "$_flag" "${_short:-}" "$@" && continue
+        ENV_ARGS+=("$_flag=$_val")
+    done
+    for _e in "${_STUB_ENV_BOOL[@]}"; do
+        read -r _var _flag <<< "$_e"
+        [[ "${!_var+set}" == set ]] || continue
+        _val="${!_var}"
+        _env_cli_sets "$_flag" "" "$@" && continue
+        if [[ "$_flag" == --exclusive ]] && [[ "$_val" == user || "$_val" == mcs || "$_val" == topo ]]; then
+            ENV_ARGS+=("--exclusive=$_val")
+        elif _env_on "$_val"; then
+            ENV_ARGS+=("$_flag")
+        fi
+    done
+    # SBATCH_DEBUG: 1 is -v, 2 is -vv.
+    if [[ "${SBATCH_DEBUG+set}" == set ]] && ! _env_cli_sets --verbose "" "$@"; then
+        case "$SBATCH_DEBUG" in
+            1) ENV_ARGS+=(--verbose) ;;
+            2) ENV_ARGS+=(--verbose --verbose) ;;
+            ""|0) ;;
+            *) echo "sbatch: warning: SBATCH_DEBUG='$SBATCH_DEBUG' is not forwarded (only 1 or 2); pass --verbose explicitly." >&2 ;;
+        esac
+    fi
+    for _e in "${_STUB_ENV_REFUSED[@]}"; do
+        _var="${_e%%|*}"
+        [[ "${!_var+set}" == set && -n "${!_var}" ]] || continue
+        echo "sbatch: warning: $_var is set but not forwarded: ${_e#*|}. Unset $_var to silence this." >&2
+    done
+    for _e in "${_STUB_ENV_UNLISTED[@]}"; do
+        read -r _var _flag <<< "$_e"
+        [[ "${!_var+set}" == set && -n "${!_var}" ]] || continue
+        echo "sbatch: warning: $_var is set but not forwarded: $_flag is not allowed inside the sandbox. Unset $_var to silence this." >&2
+    done
+    return 0
+}
+
+# _sbatch_env_note — after a failed submit, say which flags came from the
+# environment (a refused --output/--error/--job-name value would otherwise
+# look like the caller typed it).
+_sbatch_env_note() {
+    (( ${#ENV_ARGS[@]} )) || return 0
+    echo "sbatch: note: these flags came from your SBATCH_* environment: ${ENV_ARGS[*]} (unset the variable or pass the flag explicitly to override)." >&2
+}
+
 # ── Parse arguments to find --wrap and script file ───────────────
 # We need to intercept --wrap (send as SCRIPT) and the script file
 # (read and send as SCRIPT). Everything else is forwarded as ARGs.
@@ -52,8 +223,11 @@ if [[ -n "$WRAP_CMD" ]]; then
     # body over 128 KiB (MAX_ARG_STRLEN) breaks every exec with E2BIG.
     _CHAPERON_SCRIPT="#!/bin/bash --
 $WRAP_CMD"
-    chaperon_call sbatch "${FORWARD_ARGS[@]}"
-    exit $?
+    _sbatch_env_args "${FORWARD_ARGS[@]}"
+    _rc=0
+    chaperon_call sbatch "${ENV_ARGS[@]+"${ENV_ARGS[@]}"}" "${FORWARD_ARGS[@]}" || _rc=$?
+    (( _rc == 0 )) || _sbatch_env_note
+    exit "$_rc"
 fi
 
 # No --wrap: look for a script file among the forward args.
@@ -156,8 +330,11 @@ if [[ -n "$SCRIPT_FILE" ]]; then
     # Not exported (see the --wrap branch above).
     _CHAPERON_SCRIPT="$(cat "$SCRIPT_FILE")"
     _CHAPERON_SCRIPT_ARGS=("${SCRIPT_ARGS[@]+"${SCRIPT_ARGS[@]}"}")
-    chaperon_call sbatch "${FINAL_ARGS[@]}"
-    exit $?
+    _sbatch_env_args "${FINAL_ARGS[@]+"${FINAL_ARGS[@]}"}"
+    _rc=0
+    chaperon_call sbatch "${ENV_ARGS[@]+"${ENV_ARGS[@]}"}" "${FINAL_ARGS[@]}" || _rc=$?
+    (( _rc == 0 )) || _sbatch_env_note
+    exit "$_rc"
 fi
 
 # No --wrap and no script file — pass through (e.g., --help, --version)
