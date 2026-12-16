@@ -1220,11 +1220,132 @@ _resolve_path() {
 #
 # Step 3 runs on every backend, including landlock, so a later
 # bwrap/firejail session never inherits a link planted by an earlier
-# landlock session. What it cannot close: a landlock session running
+# landlock session. Its cost must not grow with the retained history
+# (#105: ~49k staged job logs made a launch take minutes on NFS), see
+# _purge_planted_state_entries. What it cannot close: a landlock session running
 # CONCURRENTLY on the same project can plant a link at any time (the
 # project tree is writable to it and landlock has no mount overlay), so
 # a bwrap/firejail session's job can race it. Do not mix landlock with
 # other backends on the same project on shared-Slurm hosts.
+# ── Planted-entry purge, incremental (#105) ──────────────────────
+#
+# The purge must find (a) symlinks and special files and (b) regular files
+# with a link count above 1 anywhere under .sandbox-state. (a) is read off
+# the directory entries (d_type), so one walk finds it with no per-file
+# stat. (b) needs a stat per regular file, which on an NFS project with
+# tens of thousands of staged job logs took minutes per launch.
+#
+# A hard link can only be PLANTED by creating a directory entry, and that
+# changes the ctime of the directory that holds it; a ctime cannot be set
+# by the agent (unlike mtime), only the kernel's clock moves it. So (b)
+# only has to look at the regular files directly inside directories whose
+# ctime is newer than the last clean scan. Every launch still walks the
+# whole tree for (a), and the first launch of a project, or one whose
+# stamp is missing, unreadable, or from the future, scans everything.
+#
+# The stamp (the epoch at which the last clean scan STARTED, so anything
+# changed during it is looked at again) lives in the sandbox's own config
+# dir, keyed by project, never in .sandbox-state: that dir is writable by
+# landlock and pre-fix sessions, the config dir is read-only to bwrap and
+# firejail sessions (_HOME_ALWAYS_READONLY) and has the same trust level
+# as user.conf. A landlock launch deletes the stamp, because that session
+# can plant anything, so the next launch scans everything again.
+# Accepted limit: a session that can write the config dir (landlock with a
+# writable ancestor, which already warns) can forge the stamp; it could
+# equally edit user.conf, a larger bypass of the same boundary.
+#
+# The stamp is a client clock reading, entry ctimes come from the
+# filesystem's clock (an NFS server's); a slack on the stored time covers
+# skew up to that much.
+_STATE_SCAN_SLACK=3600
+
+_purge_planted_state_entries() {
+    local _proj="$1" _state="$2" _backend="$3"
+    local _dir="$_USER_DATA_DIR/.state-scan" _stamp _t0 _last="" _since=""
+    local _rc=0 _planted="" _out _rec _i _tmp=""
+    local -a _changed=()
+    _stamp="$_dir/$(printf '%s' "$_proj" | md5sum | cut -c1-16)"
+    printf -v _t0 '%(%s)T' -1
+
+    case "$_backend" in
+        bwrap|firejail)
+            if [[ -f "$_stamp" && ! -L "$_stamp" ]]; then
+                read -r _last < "$_stamp" 2>/dev/null || true
+            fi
+            if [[ "$_last" =~ ^[0-9]{1,12}$ ]] \
+               && (( _last > _STATE_SCAN_SLACK && _last <= _t0 + _STATE_SCAN_SLACK )); then
+                _since=$(( _last - _STATE_SCAN_SLACK ))
+            fi
+            ;;
+        *)
+            # Not read-only to the session: it can plant anything.
+            rm -f -- "$_stamp" 2>/dev/null || true
+            ;;
+    esac
+
+    if [[ -z "$_since" ]]; then
+        _planted="$(find -P "$_state" -mindepth 1 \
+            \( -type l -o \( -type f -links +1 \) -o \( ! -type f ! -type d \) \) \
+            -print -delete 2>/dev/null)" || _rc=$?
+    else
+        mkdir -p -m 700 -- "$_dir" 2>/dev/null \
+            && _tmp="$(mktemp "$_dir/.scan.XXXXXX" 2>/dev/null)" || _tmp=""
+        if [[ -z "$_tmp" ]]; then
+            # No place to keep the walk's result: do the full scan.
+            _planted="$(find -P "$_state" -mindepth 1 \
+                \( -type l -o \( -type f -links +1 \) -o \( ! -type f ! -type d \) \) \
+                -print -delete 2>/dev/null)" || _rc=$?
+        else
+            # One walk: delete symlinks/special files (P records), list
+            # directories changed since the last clean scan (D records).
+            find -P "$_state" \
+                \( \( -type l -o \( ! -type f ! -type d \) \) -printf 'P %p\0' -delete \) \
+                -o \( -type d -newerct "@$_since" -printf 'D %p\0' \) \
+                > "$_tmp" 2>/dev/null || _rc=$?
+            while IFS= read -r -d '' _rec; do
+                case "$_rec" in
+                    "P "*) _planted+="${_rec#P }"$'\n' ;;
+                    "D "*) _changed+=("${_rec#D }") ;;
+                esac
+            done < "$_tmp"
+            rm -f -- "$_tmp" 2>/dev/null || true
+            if (( _rc != 0 )); then
+                # The walk failed (an unreadable directory, or a find
+                # without -newerct): never trust a partial incremental
+                # scan, do the full one.
+                _rc=0
+                _out="$(find -P "$_state" -mindepth 1 \
+                    \( -type l -o \( -type f -links +1 \) -o \( ! -type f ! -type d \) \) \
+                    -print -delete 2>/dev/null)" || _rc=$?
+                [[ -z "$_out" ]] || _planted+="$_out"$'\n'
+            else
+                # Hard links: only regular files directly inside a changed
+                # directory, one find for a whole batch of directories.
+                for (( _i = 0; _i < ${#_changed[@]}; _i += 200 )); do
+                    _out="$(find -P "${_changed[@]:_i:200}" -mindepth 1 -maxdepth 1 \
+                        -type f -links +1 -print -delete 2>/dev/null)" || _rc=$?
+                    [[ -z "$_out" ]] || _planted+="$_out"$'\n'
+                done
+            fi
+        fi
+    fi
+
+    # Remember this scan only when it was clean and only for sessions
+    # that cannot plant afterwards.
+    if (( _rc == 0 )); then
+        case "$_backend" in
+            bwrap|firejail)
+                if mkdir -p -m 700 -- "$_dir" 2>/dev/null \
+                   && printf '%s\n' "$_t0" > "$_stamp.$$" 2>/dev/null; then
+                    mv -f -- "$_stamp.$$" "$_stamp" 2>/dev/null || rm -f -- "$_stamp.$$"
+                fi
+                ;;
+        esac
+    fi
+    [[ -z "$_planted" ]] || printf '%s' "$_planted"
+    return 0
+}
+
 _prepare_sandbox_state_dir() {
     local _proj="$1" _backend="$2"
     local _state="$_proj/.sandbox-state"
@@ -1266,12 +1387,10 @@ _prepare_sandbox_state_dir() {
     chmod 700 -- "$_state" 2>/dev/null || true
 
     # (3) purge planted links / special files anywhere under the state
-    # dir. find -P never follows symlinks, and -delete on a symlink
-    # removes the link, not its target.
+    # dir (find -P never follows symlinks, and -delete on a symlink
+    # removes the link, not its target).
     local _planted
-    _planted="$(find -P "$_state" -mindepth 1 \
-        \( -type l -o \( -type f -links +1 \) -o \( ! -type f ! -type d \) \) \
-        -print -delete 2>/dev/null)" || true
+    _planted="$(_purge_planted_state_entries "$_proj" "$_state" "$_backend")" || true
     if [[ -n "$_planted" ]]; then
         echo "sandbox: WARNING — removed entries under '$_state' that the chaperon never creates (symlinks / hard links / special files, planted by an earlier session):" >&2
         printf '%s\n' "$_planted" | head -20 | sed 's/^/  /' >&2

@@ -41,7 +41,7 @@ A read-only overlay only protects a directory that exists when the backend argv 
 
 1. If `.sandbox-state`, `slurm-logs/` or `chaperon/` is a symlink, it is removed (with a warning) and recreated as a real directory. Any other non-directory there is a hard error.
 2. On bwrap and firejail, `.sandbox-state/{slurm-logs,chaperon}` are created (mode 700) so the RO overlay applies from the very first session. The backends refuse to start rather than launch without the overlay.
-3. On every backend, symlinks, multiply-linked regular files and special files anywhere under `.sandbox-state/` are deleted (with a warning listing them). Neither the chaperon nor slurmstepd ever creates these, so anything found was planted by an earlier session that could write there.
+3. On every backend, symlinks, multiply-linked regular files and special files anywhere under `.sandbox-state/` are deleted (with a warning listing them). Neither the chaperon nor slurmstepd ever creates these, so anything found was planted by an earlier session that could write there. Symlinks and special files are found by one walk of the directory entries on every launch. A hard link can only be planted by creating a directory entry, which changes that directory's ctime (the agent cannot set a ctime), so the more expensive link-count check only looks at the files directly inside directories changed since the last clean scan.
 
 **What landlock can and cannot do.** A landlock session can always write anything under `.sandbox-state/`; there is no way to make it read-only there. The launcher-side purge means a *later* bwrap/firejail session never inherits a link planted by an earlier landlock session. It cannot help against a landlock session that runs *concurrently* with a bwrap/firejail session on the same project: the landlock agent can plant a link between the purge and slurmstepd's `open()`. Do not run landlock sessions on a project at the same time as bwrap/firejail sessions on shared-Slurm hosts. (Landlock sessions can also reach munge and the real `sbatch` directly; see the SPANK hardening in `docs/admin/hardening.md`.)
 
@@ -76,13 +76,16 @@ So the narrow RO overlay for this one chaperon-owned path is consistent with the
 
 ## Lifecycle
 
-**Keep forever.** `.sandbox-state/` is a sandbox artifact. Logs accumulate (job count × log size). To reclaim:
+Two things live here with different lifetimes:
+
+- **`chaperon/<session-id>.log` is pruned.** The same retention as the XDG log location applies: logs older than `CHAPERON_LOG_RETAIN_DAYS` (default 7) are deleted, and if the logs exceed 50 MiB the oldest go first. It runs in the background at each chaperon startup, only looks at `*.log` files directly inside `chaperon/`, and never touches anything else. (Releases before this one skipped the prune for this location, so the logs accumulated.)
+- **`slurm-logs/` is kept forever.** It is the job output the in-sandbox symlinks point at, so there is no automatic sweeper; the operator decides the policy for their project (a cron job, a `find -mtime` line in a Makefile target). To reclaim everything:
 
 ```sh
 rm -rf $project_dir/.sandbox-state/
 ```
 
-No automatic sweeper. If accumulation becomes a problem, the operator decides the right policy for their project (e.g., a cron job, a `find -mtime` line in a Makefile target).
+Retained history does not slow launches down: the purge of planted entries (see above) walks the tree once but only stats files in directories that changed since the last clean scan. That record is a per-project stamp under `~/.config/agent-sandbox/.state-scan/`; delete it to force a full scan. A landlock launch removes it, and a missing, unreadable or future-dated stamp means a full scan.
 
 ## Discoverability
 
