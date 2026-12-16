@@ -2839,6 +2839,99 @@ if command -v python3 &>/dev/null; then
     fi
     unset -f _cx_ed
     unset _cx_bad _cx_ma _cx_ml _cx_got _cx_m _cx_in _cx_o _cx_l _cx_x _cx_pair _cx_orig _cx_crlf _cx_want _cx_real _cx_cp _cx_one _cx_out
+
+    # ── CL: Claude Code's own sandbox (CLAUDE_INNER_SANDBOX, #103) ────
+    # Claude Code can run its Bash commands in a bubblewrap sandbox of its
+    # own (sandbox.enabled), which cannot start in here for the same reason
+    # as Codex's. The overlay sets sandbox.enabled=false in the sandbox-
+    # private merged settings.json (never the real file) unless
+    # ALLOW_NESTED_SANDBOX lets it start. CL01 the mode choice, CL02 the
+    # overlay end to end, CL03 the settings the merge must keep.
+    _cl_bad=()
+    _cl_mode() {  # _cl_mode BACKEND [VAR=VALUE...] — mode the overlay picks
+        local _b="$1"; shift
+        ( SANDBOX_BACKEND="$_b"; export SANDBOX_BACKEND
+          for _kv in "$@"; do export "$_kv"; done
+          source "$SCRIPT_DIR/agents/claude/overlay.sh"; _claude_inner_sandbox_mode 2>&1 )
+    }
+    _cl_got="bwrap=$(_cl_mode bwrap) bwrap+nested=$(_cl_mode bwrap ALLOW_NESTED_SANDBOX=true) firejail=$(_cl_mode firejail) firejail+nested=$(_cl_mode firejail ALLOW_NESTED_SANDBOX=true) landlock=$(_cl_mode landlock ALLOW_NESTED_SANDBOX=true) other=$(_cl_mode "")"
+    [[ "$_cl_got" == "bwrap=off bwrap+nested=keep firejail=off firejail+nested=off landlock=off other=keep" ]] || _cl_bad+=("auto: $_cl_got")
+    _cl_got="keep=$(_cl_mode bwrap CLAUDE_INNER_SANDBOX=keep) off=$(_cl_mode bwrap CLAUDE_INNER_SANDBOX=off ALLOW_NESTED_SANDBOX=true) bogus=$(_cl_mode bwrap CLAUDE_INNER_SANDBOX=nope | tr '\n' ' ')"
+    [[ "$_cl_got" == "keep=keep off=off bogus=sandbox: warning: claude: CLAUDE_INNER_SANDBOX='nope' is not auto|off|keep; using auto off " ]] || _cl_bad+=("explicit/bogus: $_cl_got")
+    if [[ ${#_cl_bad[@]} -eq 0 ]]; then
+        pass "CL01: CLAUDE_INNER_SANDBOX=auto switches Claude's sandbox off unless a nested sandbox can start (bwrap + ALLOW_NESTED_SANDBOX); keep/off explicit; unknown value warns and falls back to auto"
+    else
+        fail "CL01: Claude inner-sandbox mode choice" "$(printf '%s | ' "${_cl_bad[@]}")"
+    fi
+    _cl_bad=()
+
+    # CL02. The overlay on a fake HOME: the real ~/.claude/settings.json is
+    # never edited, the merged copy is rebuilt on every launch (nothing of
+    # an earlier launch's mode is inherited), and what the user set beyond
+    # the sandbox switch survives the merge.
+    _cl_key() {  # _cl_key FILE — "enabled" value of the sandbox key, or "absent"
+        python3 -c 'import json,sys
+d=json.load(open(sys.argv[1])); s=d.get("sandbox")
+print("absent" if s is None else (s.get("enabled","unset") if isinstance(s,dict) else "nondict"))' "$1" 2>/dev/null || echo "unreadable"
+    }
+    _h="$_ovl_base/cl"; _ovl_fresh "$_h"
+    printf '{"model":"opus","sandbox":{"enabled":true,"excludedCommands":["git *"]},"permissions":{"allow":["Bash(ls)"]}}' > "$_h/.claude/settings.json"
+    _cl_real="$(cat "$_h/.claude/settings.json")"; _cl_cp="$_h/.claude/sandbox-config/settings.json"
+    SANDBOX_BACKEND=bwrap _ovl_run claude "$_h" >/dev/null
+    [[ "$(_cl_key "$_cl_cp")" == "False" ]] || _cl_bad+=("auto/bwrap: sandbox.enabled is $(_cl_key "$_cl_cp"), want False")
+    python3 - "$_cl_cp" <<'PYCHK' || _cl_bad+=("auto/bwrap: the rest of the user's settings were not kept")
+import json, sys
+d = json.load(open(sys.argv[1]))
+ok = (d.get("model") == "opus" and d["sandbox"].get("excludedCommands") == ["git *"]
+      and "Bash(ls)" in d["permissions"]["allow"] and "Bash" in d["permissions"]["allow"])
+sys.exit(0 if ok else 1)
+PYCHK
+    [[ "$(cat "$_h/.claude/settings.json")" == "$_cl_real" ]] || _cl_bad+=("the REAL ~/.claude/settings.json was changed")
+    [[ -f "$_cl_cp" && ! -L "$_cl_cp" && "$(stat -c %a "$_cl_cp")" == 444 ]] || _cl_bad+=("merged copy is not a regular 0444 file")
+    # keep, and auto with a nested sandbox that can start: the user's value stays
+    SANDBOX_BACKEND=bwrap CLAUDE_INNER_SANDBOX=keep _ovl_run claude "$_h" >/dev/null
+    [[ "$(_cl_key "$_cl_cp")" == "True" ]] || _cl_bad+=("keep: sandbox.enabled is $(_cl_key "$_cl_cp"), want True (and no residue of the earlier off launch)")
+    SANDBOX_BACKEND=bwrap ALLOW_NESTED_SANDBOX=true _ovl_run claude "$_h" >/dev/null
+    [[ "$(_cl_key "$_cl_cp")" == "True" ]] || _cl_bad+=("auto+ALLOW_NESTED_SANDBOX: sandbox.enabled is $(_cl_key "$_cl_cp"), want True")
+    # a user who never enabled it: off writes an explicit false, keep adds nothing
+    printf '{"model":"opus"}' > "$_h/.claude/settings.json"
+    SANDBOX_BACKEND=firejail _ovl_run claude "$_h" >/dev/null
+    [[ "$(_cl_key "$_cl_cp")" == "False" ]] || _cl_bad+=("no sandbox key, firejail: want an explicit False, got $(_cl_key "$_cl_cp")")
+    SANDBOX_BACKEND=bwrap CLAUDE_INNER_SANDBOX=keep _ovl_run claude "$_h" >/dev/null
+    [[ "$(_cl_key "$_cl_cp")" == "absent" ]] || _cl_bad+=("no sandbox key, keep: want it absent, got $(_cl_key "$_cl_cp")")
+    # no settings.json at all
+    _h="$_ovl_base/cl-none"; _ovl_fresh "$_h"
+    SANDBOX_BACKEND=landlock _ovl_run claude "$_h" >/dev/null
+    [[ "$(_cl_key "$_h/.claude/sandbox-config/settings.json")" == "False" ]] || _cl_bad+=("no settings.json: not created with the switch off")
+    # a planted symlink never leaks the target into the merged copy
+    _h="$_ovl_base/cl-leak"; _ovl_fresh "$_h"; ln -s "$_h/.ssh/id_rsa" "$_h/.claude/settings.json"
+    SANDBOX_BACKEND=bwrap _ovl_run claude "$_h" >/dev/null
+    grep -qs SECRET-KEY "$_h/.claude/sandbox-config/settings.json" && _cl_bad+=("secret copied into the merged settings via a planted symlink")
+    if [[ ${#_cl_bad[@]} -eq 0 ]]; then
+        pass "CL02: Claude overlay edits only the merged settings copy: off by default, kept with keep or a startable nested sandbox, rebuilt every launch; real file and symlink cases safe"
+    else
+        fail "CL02: Claude overlay inner-sandbox edit" "$(printf '%s | ' "${_cl_bad[@]}")"
+    fi
+    _cl_bad=()
+
+    # CL03. Settings that are not JSON objects: a file that is not JSON is
+    # replaced by the merge as before (the sandbox permissions still apply)
+    # and the switch is set; a non-object `sandbox` value is replaced.
+    _h="$_ovl_base/cl-bad"; _ovl_fresh "$_h"
+    printf '{not json' > "$_h/.claude/settings.json"
+    SANDBOX_BACKEND=bwrap _ovl_run claude "$_h" >/dev/null
+    [[ "$(_cl_key "$_h/.claude/sandbox-config/settings.json")" == "False" ]] \
+        && grep -q '"Bash"' "$_h/.claude/sandbox-config/settings.json" || _cl_bad+=("invalid JSON: merge not applied")
+    printf '{"sandbox":"yes"}' > "$_h/.claude/settings.json"
+    SANDBOX_BACKEND=bwrap _ovl_run claude "$_h" >/dev/null
+    [[ "$(_cl_key "$_h/.claude/sandbox-config/settings.json")" == "False" ]] || _cl_bad+=("non-object sandbox value: not replaced")
+    if [[ ${#_cl_bad[@]} -eq 0 ]]; then
+        pass "CL03: invalid settings.json and a non-object sandbox value are handled, the sandbox permissions still merged"
+    else
+        fail "CL03: Claude overlay with unusual settings.json" "$(printf '%s | ' "${_cl_bad[@]}")"
+    fi
+    unset -f _cl_mode _cl_key
+    unset _cl_bad _cl_got _cl_real _cl_cp
     unset -f _ovl_run _ovl_fresh _ovl_plant_tmp _ovl_escaped
 else
     skip "Agent overlay symlink tests: python3 not available"
@@ -8790,6 +8883,177 @@ if is_bwrap; then
     rm -rf "$_secw_bin"
 fi
 
+
+# ── NS: nested sandboxes (ALLOW_NESTED_SANDBOX, #103) ──────────────
+# Opt-in, bwrap only: the seccomp filter stops denying mount, umount2 and
+# pivot_root (what a nested bubblewrap needs); everything else stays
+# denied. NS01 the filter, NS02 nested bwrap off/on, NS03 what a nested
+# namespace still cannot do, NS04 nothing the agent controls turns it on,
+# NS05 the admin pin, NS06 the other backends warn, NS07 reload.
+_ns_gen="$SCRIPT_DIR/backends/generate-seccomp.py"
+if command -v python3 >/dev/null 2>&1 && [[ -f "$_ns_gen" ]]; then
+    _ns_out="$(python3 - "$_ns_gen" <<'PYNS'
+import platform, struct, subprocess, sys
+gen = sys.argv[1]
+if platform.machine() not in ("x86_64", "aarch64"):
+    print("UNSUPPORTED"); sys.exit(0)
+def denied(*args):
+    p = subprocess.run([sys.executable, gen, *args], capture_output=True)
+    raw = p.stdout
+    ins = [struct.unpack("HBBI", raw[i:i + 8]) for i in range(0, len(raw), 8)]
+    return p.returncode, {k for code, jt, jf, k in ins if code == 0x15}  # JEQ K
+rc0, base = denied()
+rc1, nested = denied("--allow-nested-sandbox")
+rc2, _ = denied("--no-such-flag")
+if platform.machine() == "x86_64":
+    trio, newapi = {165, 166, 155}, {428, 429, 430, 431, 432, 433, 442}
+else:
+    trio, newapi = {40, 39, 41}, {428, 429, 430, 431, 432, 433, 442}
+bad = []
+if rc0 or rc1: bad.append("generator failed")
+if not (trio <= base): bad.append("default does not deny mount/umount2/pivot_root")
+if not (newapi <= base): bad.append("default does not deny the new mount API")
+if base - nested != trio: bad.append("--allow-nested-sandbox drops %s, want exactly %s" % (sorted(base - nested), sorted(trio)))
+if nested - base: bad.append("--allow-nested-sandbox adds rules")
+if not (newapi <= nested): bad.append("new mount API no longer denied with the option")
+if not ({425, 426, 427} <= nested): bad.append("io_uring no longer denied with the option")
+if rc2 != 2: bad.append("unknown flag not refused (rc=%s)" % rc2)
+print("OK" if not bad else "; ".join(bad))
+PYNS
+)"
+    if [[ "$_ns_out" == UNSUPPORTED ]]; then
+        skip "NS01: seccomp generator supports only x86_64 and aarch64"
+    elif [[ "$_ns_out" == OK ]]; then
+        pass "NS01: default filter denies mount/umount2/pivot_root and the new mount API; --allow-nested-sandbox drops exactly the first three; unknown flags are refused"
+    else
+        fail "NS01: seccomp filter with --allow-nested-sandbox" "$_ns_out"
+    fi
+else
+    skip "NS01: python3 or the seccomp generator is missing"
+fi
+
+if is_bwrap && command -v bwrap >/dev/null 2>&1 && command -v unshare >/dev/null 2>&1; then
+    _ns_conf="$HOME/.config/agent-sandbox/conf.d/zz-test-nested-$$.conf"
+    _TEST_TEMP_FILES+=("$_ns_conf")
+    mkdir -p "$HOME/.config/agent-sandbox/conf.d"
+    _ns_nb='bwrap --unshare-user --unshare-pid --ro-bind / / --dev /dev --proc /proc --tmpfs /tmp /bin/true'
+    # NS02. A nested bubblewrap fails by default, with the error the issue
+    # reports; ALLOW_NESTED_SANDBOX=true in a config file lets it start;
+    # the same variable in the environment does nothing.
+    if sandbox unshare -Ur true; then
+        sandbox bash -c "$_ns_nb"; _ns_rc_off=$?; _ns_msg_off="$OUTPUT"
+        ALLOW_NESTED_SANDBOX=true sandbox bash -c "$_ns_nb"; _ns_rc_env=$?
+        printf 'ALLOW_NESTED_SANDBOX=true\n' > "$_ns_conf"
+        sandbox bash -c "$_ns_nb && echo NESTED-OK"; _ns_rc_on=$?; _ns_msg_on="$OUTPUT"
+        rm -f "$_ns_conf"
+        if (( _ns_rc_off != 0 && _ns_rc_env != 0 && _ns_rc_on == 0 )) && [[ "$_ns_msg_on" == *NESTED-OK* ]]; then
+            pass "NS02: a nested bubblewrap fails by default, starts with ALLOW_NESTED_SANDBOX=true in a config file, and ignores it in the environment"
+        else
+            fail "NS02: nested bubblewrap off/on" "off rc=$_ns_rc_off env rc=$_ns_rc_env on rc=$_ns_rc_on; off: ${_ns_msg_off:0:120}; on: ${_ns_msg_on:0:120}"
+        fi
+
+        # NS03. With the option on, a process that makes its own user and
+        # mount namespace is still confined by what this sandbox mounted:
+        # none of the inherited mounts can be unmounted or made writable,
+        # a BLOCKED_FILES entry and a read-only HOME stay as they are, the
+        # session registry stays invisible, and the new mount API is still
+        # denied. It does gain mount(2) in its own namespace, so the probe
+        # first shows it really can mount there (a vacuous probe fails).
+        _ns_blocked="$HOME/.cache/asb-test-ns03-blocked-$$"
+        mkdir -p "$HOME/.cache"; echo NS03-SECRET > "$_ns_blocked"; _TEST_TEMP_FILES+=("$_ns_blocked")
+        printf 'ALLOW_NESTED_SANDBOX=true\nBLOCKED_FILES+=("%s")\n' "$_ns_blocked" > "$_ns_conf"
+        _ns_probe='
+            b=0
+            d=$(mktemp -d) && mount -t tmpfs t "$d" 2>/dev/null && umount "$d" 2>/dev/null || { echo "VACUOUS: cannot mount in own namespace"; exit 0; }
+            grep -q NS03-SECRET "$1" 2>/dev/null && { echo "BLOCKED_FILES entry readable"; b=1; }
+            touch "$HOME/ns03-write-test" 2>/dev/null && { echo "read-only HOME is writable"; b=1; }
+            while read -r _ _ _ _ mp opts _; do mp=$(printf "%b" "$mp")
+                case ",$opts," in *,ro,*) mount -o remount,rw "$mp" 2>/dev/null && { echo "ro->rw remount succeeded: $mp"; b=1; } ;; esac
+            done < /proc/self/mountinfo
+            while read -r _ _ _ _ mp _; do mp=$(printf "%b" "$mp"); [ "$mp" = / ] && continue
+                umount "$mp" 2>/dev/null && { echo "inherited mount detached: $mp"; b=1; }
+            done < <(tac /proc/self/mountinfo)
+            n=$(ls -A "${XDG_RUNTIME_DIR:-/nonexistent}/agent-sandbox/sessions" "$HOME/.local/state/agent-sandbox/sessions" 2>/dev/null | grep -vc ":\|^$")
+            [ "$n" = 0 ] || { echo "session registry visible ($n entries)"; b=1; }
+            python3 -c "import ctypes,os;l=ctypes.CDLL(None,use_errno=True);r=l.syscall(430,b\"tmpfs\",0);os._exit(0 if (r==-1 and ctypes.get_errno()==1) else 1)" 2>/dev/null || { echo "fsopen not denied"; b=1; }
+            [ $b = 0 ] && echo NS03-CONFINED'
+        HOME_ACCESS=read sandbox unshare -Urm bash -c "$_ns_probe" _ "$_ns_blocked"
+        _ns_rc=$?; _ns_o="$OUTPUT"; rm -f "$_ns_conf"
+        if [[ "$_ns_o" == *VACUOUS* ]]; then
+            skip "NS03: the namespace cannot mount here, nothing to confine"
+        elif (( _ns_rc == 0 )) && [[ "$_ns_o" == *NS03-CONFINED* ]]; then
+            pass "NS03: with ALLOW_NESTED_SANDBOX a nested user+mount namespace cannot detach or make writable any inherited mount, read BLOCKED_FILES, write a read-only HOME, see the session registry, or use the new mount API"
+        else
+            fail "NS03: nested namespace escaped a restriction" "rc=$_ns_rc: ${_ns_o:0:400}"
+        fi
+
+        # NS04. Nothing the sandboxed process controls can turn it on: the
+        # config files that can are not writable from inside, and a job
+        # submitted from inside cannot carry it (the chaperon deny-list is
+        # checked against sandbox-lib.sh's scalars elsewhere in this file).
+        _ns_plant="$HOME/.config/agent-sandbox/conf.d/zz-test-planted-$$.conf"; _TEST_TEMP_FILES+=("$_ns_plant")
+        sandbox bash -c "echo ALLOW_NESTED_SANDBOX=true > '$_ns_plant'" || true
+        if [[ ! -e "$_ns_plant" ]]; then
+            pass "NS04: the sandboxed process cannot write a conf.d file that would enable nested sandboxes"
+        else
+            fail "NS04: sandboxed process planted a conf.d file" "$(cat "$_ns_plant")"; rm -f "$_ns_plant"
+        fi
+    else
+        skip "NS02-NS04: user namespaces cannot be created inside the sandbox on this host"
+    fi
+    rm -f "$_ns_conf"
+else
+    skip "NS02-NS04: need the bwrap backend with bwrap and unshare installed"
+fi
+
+# NS05. The admin pin, driven through _load_config_layers like the real
+# launch: an explicit admin `false` cannot be undone by the user config; an
+# admin `true` or silence leaves the user's choice alone; default is false.
+_ns_cfg() {  # _ns_cfg ADMIN-CONF-TEXT USER-CONF-TEXT -> effective value (and any warning)
+    local _t; _t="$(mktemp -d)"
+    printf '%s\n' "$1" > "$_t/admin.conf"; printf '%s\n' "$2" > "$_t/user.conf"
+    ( export _SANDBOX_LIB_NO_INIT=1 HOME="$_t"
+      source "$SCRIPT_DIR/sandbox-lib.sh" 2>/dev/null
+      _ADMIN_CONF="$_t/admin.conf"; _USER_CONF="$_t/user.conf"; _USER_DATA_DIR="$_t"
+      _load_config_layers > "$_t/out" 2>&1
+      printf 'warned=%s value=%s\n' "$(grep -c 'ALLOW_NESTED_SANDBOX.*restored' "$_t/out")" "$ALLOW_NESTED_SANDBOX" )
+    rm -rf "$_t"
+}
+_ns_bad=()
+_ns_got="$(_ns_cfg 'ALLOW_NESTED_SANDBOX=false' 'ALLOW_NESTED_SANDBOX=true')"; [[ "$_ns_got" == "warned=1 value=false" ]] || _ns_bad+=("admin false + user true: $_ns_got")
+_ns_got="$(_ns_cfg 'ALLOW_NESTED_SANDBOX=false' '')";                          [[ "$_ns_got" == "warned=0 value=false" ]] || _ns_bad+=("admin false + user silent: $_ns_got")
+_ns_got="$(_ns_cfg 'ALLOW_NESTED_SANDBOX=true' 'ALLOW_NESTED_SANDBOX=false')"; [[ "$_ns_got" == "warned=0 value=false" ]] || _ns_bad+=("admin true + user false: $_ns_got")
+_ns_got="$(_ns_cfg 'ALLOW_NESTED_SANDBOX=true' '')";                           [[ "$_ns_got" == "warned=0 value=true" ]]  || _ns_bad+=("admin true + user silent: $_ns_got")
+_ns_got="$(_ns_cfg '# silent' 'ALLOW_NESTED_SANDBOX=true')";                   [[ "$_ns_got" == "warned=0 value=true" ]]  || _ns_bad+=("admin silent + user true: $_ns_got")
+_ns_got="$(_ns_cfg '# silent' '')";                                            [[ "$_ns_got" == "warned=0 value=false" ]] || _ns_bad+=("both silent: $_ns_got")
+if [[ ${#_ns_bad[@]} -eq 0 ]]; then
+    pass "NS05: an explicit admin ALLOW_NESTED_SANDBOX=false cannot be turned on by the user config; default is false"
+else
+    fail "NS05: admin pin for ALLOW_NESTED_SANDBOX" "$(printf '%s | ' "${_ns_bad[@]}")"
+fi
+unset -f _ns_cfg; unset _ns_bad _ns_got
+
+# NS06/NS07. firejail and landlock cannot host a nested sandbox and say so;
+# bwrap does not warn; a change is a restart for `reload`.
+_ns_sed='/^_warn_backend_feature_gaps/,/^}/p'
+_ns_fn="$(sed -n "$_ns_sed" "$SCRIPT_DIR/sandbox-lib.sh")"
+_ns_out="$( export _SANDBOX_LIB_NO_INIT=1; source "$SCRIPT_DIR/sandbox-lib.sh" 2>/dev/null
+    # defined after the NO_INIT return of the library: taken from the file above
+    eval "$_ns_fn"
+    # the library runs with errexit+pipefail: a count of 0 must not end the loop
+    for _b in landlock firejail bwrap; do
+        for _v in true false; do
+            _n="$(ALLOW_NESTED_SANDBOX=$_v SANDBOX_BACKEND=$_b _warn_backend_feature_gaps 2>&1 | grep -c 'ALLOW_NESTED_SANDBOX has no effect' || true)"
+            printf '%s-%s=%s ' "$_b" "$_v" "$_n"
+        done
+    done
+    _n="$(declare -f _sess_dump_launch_config | grep -c ALLOW_NESTED_SANDBOX || true)"
+    printf 'reload=%s' "$_n" )"
+if [[ "$_ns_out" == "landlock-true=1 landlock-false=0 firejail-true=1 firejail-false=0 bwrap-true=0 bwrap-false=0 reload=1" ]]; then
+    pass "NS06: ALLOW_NESTED_SANDBOX=true warns on firejail and landlock only; NS07: reload treats a change as a restart"
+else
+    fail "NS06/NS07: backend warning or reload list" "$_ns_out"
+fi
 
 # ── N02: NoNewPrivs should neuter setuid binaries (behavioural, not flag-only) ──
 # sudo -n -u root id would only succeed if setuid worked. With NNP, the

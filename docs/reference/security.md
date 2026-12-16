@@ -92,13 +92,23 @@ These are already rejected at the capability layer for unprivileged sandboxed pr
 | Syscall | Why it's safe to deny |
 |---|---|
 | `bpf` | Loads eBPF programs. Requires `CAP_BPF`/`CAP_SYS_ADMIN` for most operations. Only bcc/bpftrace/tracing tools use it; no HPC workload does. |
-| `mount`, `umount2`, `pivot_root` | Filesystem-namespace mutation. `CAP_SYS_ADMIN`-gated; not reachable from userns-only sandboxes. |
+| `mount`, `umount2`, `pivot_root` | Filesystem-namespace mutation. `CAP_SYS_ADMIN`-gated; not reachable from userns-only sandboxes. Allowed only with the opt-in [`ALLOW_NESTED_SANDBOX`](../configure.md#allow_nested_sandbox) (bwrap), see [Nested sandboxes](#nested-sandboxes-opt-in). |
 | `reboot` | Halts the machine. `CAP_SYS_BOOT`-gated. |
 | `swapon`, `swapoff` | Swap-space manipulation. `CAP_SYS_ADMIN`-gated. |
 | `personality` | Execution-domain quirks (e.g. legacy `READ_IMPLIES_EXEC`). Historically used in exploit-mitigation bypass chains (CVE-2022-1499 class). Docker restricts to "safe" values; we deny outright. |
 | `acct` | BSD process accounting. `CAP_SYS_PACCT`-gated. |
 | `quotactl` | Filesystem quota control. `CAP_SYS_ADMIN`-gated. |
 | `kcmp` | Compares two processes' kernel resources. `CAP_SYS_PTRACE`-gated across UIDs; same-UID inspection can be abused for kernel-pointer leaks. |
+
+### Nested sandboxes (opt-in)
+
+Programs that run their own bubblewrap sandbox (Claude Code's, Codex's) cannot start here by default: bubblewrap makes `/` a slave mount, mounts a tmpfs, `pivot_root`s into it and unmounts the old root, and the filter denies `mount`, `umount2` and `pivot_root`. `ALLOW_NESTED_SANDBOX=true` (bwrap backend, default `false`) removes exactly those three from the denylist. The measured need: bubblewrap 0.9.0 on Linux 6.8 starts with them allowed (`--unshare-user --unshare-pid --ro-bind / / --dev /dev --proc /proc --tmpfs /tmp`, also with `--unshare-net` and `--new-session --die-with-parent`) and fails with any one still denied. The new mount API stays denied.
+
+**What it opens.** `mount(2)` becomes callable. It only does anything in a namespace the caller owns, so in practice the agent can create a user and mount namespace and mount the filesystem types an unprivileged namespace may (tmpfs, proc, devpts, bind mounts of what it can already see, overlayfs on kernels that allow it). **The cost is kernel attack surface**: bugs in those mount paths become reachable from the sandbox, which is the layer the denylist's defense-in-depth entry for `mount` existed to close. Nested user namespaces themselves were already allowed before, so this adds the mount side to them.
+
+**What it does not open.** Verified on Ubuntu 24.04 (kernel 6.8, bubblewrap 0.9.0) from inside `unshare -Urm` with the option on, in `HOME_ACCESS` `tmpwrite`, `read` and `restricted`: of the 76 to 79 inherited mounts, none could be unmounted and none could be remounted read-write (the kernel locks mounts a less privileged namespace inherits); a `BLOCKED_FILES` entry stayed unreadable in all three, and an `EXTRA_BLOCKED_PATHS` directory in `tmpwrite` and `read` (in `restricted` that path is not mounted at all); a read-only `HOME` stayed read-only; the live session registry stayed invisible (the host held an entry during the run); `fsopen` still returned `EPERM`. The sandboxed process cannot enable the option: an environment variable is ignored, `conf.d` and `user.conf` are not writable from inside, and an admin `ALLOW_NESTED_SANDBOX=false` cannot be raised by a user config. The mount guard sees no change, because the nested mounts live in the child mount namespace. `test.sh` NS01 to NS07 cover these.
+
+**Why it is opt-in.** A nested sandbox adds little confinement on top of this one (the agent is already confined by it), so the main reason to turn it on is compatibility with a tool that insists on its own sandbox. For Claude Code the alternative is [`CLAUDE_INNER_SANDBOX`](../configure.md#claude_inner_sandbox), which switches Claude's own sandbox off and keeps the seccomp filter intact; prefer that unless you need Claude's own restrictions on top (for example its network proxy rules). `firejail` and `landlock` cannot nest.
 
 ### Argument-filtered ioctl denials (bwrap)
 

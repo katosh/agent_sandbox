@@ -41,7 +41,7 @@ ENABLED_AGENTS=("claude")
 
 ### Codex and its own sandbox
 
-Codex wraps every command in a bubblewrap sandbox of its own. That cannot work inside agent-sandbox (`bwrap: Failed to make / slave: Operation not permitted`): nested bubblewrap needs `mount(2)` and `pivot_root(2)`, and the seccomp filter denies the mount family on purpose. Loosening it for nesting would remove the layer that guards against user-namespace plus mount kernel bugs, and Codex's own sandbox adds little on top of this one, so nesting is not supported.
+Codex wraps every command in a bubblewrap sandbox of its own. That cannot work inside agent-sandbox (`bwrap: Failed to make / slave: Operation not permitted`): nested bubblewrap needs `mount(2)` and `pivot_root(2)`, and the seccomp filter denies the mount family on purpose. Loosening it for nesting removes the layer that guards against user-namespace plus mount kernel bugs, and Codex's own sandbox adds little on top of this one, so nesting is off by default. It can be switched on (bwrap backend only) with [`ALLOW_NESTED_SANDBOX`](../configure.md#allow_nested_sandbox); `CODEX_INNER_SANDBOX=auto` still prefers the Landlock mode, and `CODEX_INNER_SANDBOX=keep` lets Codex use its own bubblewrap sandbox once nesting is allowed.
 
 Instead, the `codex` overlay edits the sandbox-private copy of `config.toml` (never your real one), controlled by [`CODEX_INNER_SANDBOX`](../configure.md#codex_inner_sandbox):
 
@@ -49,6 +49,14 @@ Instead, the `codex` overlay edits the sandbox-private copy of `config.toml` (ne
 - **`off`** (the `auto` choice on older kernels and on the `landlock` backend) sets `sandbox_mode = "danger-full-access"`. Codex then runs commands without a sandbox of its own and relies on agent-sandbox, which is unchanged.
 
 If you see the `bwrap` error above, check that the `codex` agent is in `ENABLED_AGENTS` (the overlay only runs for enabled agents) and that `CODEX_INNER_SANDBOX` is not `keep`. A `-c sandbox_mode=...` flag you pass to `codex` yourself, or a project-level Codex config, overrides the overlay.
+
+### Claude Code and its own sandbox
+
+Claude Code can run its Bash commands in a bubblewrap sandbox of its own (`sandbox.enabled`, for example set by `/sandbox`). That fails inside agent-sandbox with the same `bwrap: Failed to make / slave: Operation not permitted` (issue #103). With Claude Code's default `failIfUnavailable: false` the command that triggers it fails and the later ones run without Claude's sandbox.
+
+The `claude` overlay therefore sets `sandbox.enabled` to `false` in the sandbox-private merged `settings.json` (`~/.claude/sandbox-config/settings.json`; your real `~/.claude/settings.json` is never touched), controlled by [`CLAUDE_INNER_SANDBOX`](../configure.md#claude_inner_sandbox): `auto` (the default) switches it off unless [`ALLOW_NESTED_SANDBOX`](../configure.md#allow_nested_sandbox) lets a nested bubblewrap start, `off` always, `keep` never. The copy is rebuilt on every launch.
+
+Two limits. A project's `.claude/settings.local.json` or `.claude/settings.json` that enables the sandbox (what `/sandbox` writes) wins over the user-scope merged copy, because Claude Code's precedence is managed > command line > local > project > user; set `"sandbox": {"enabled": false}` in that project file, or opt in to nesting. And `sandbox.enableWeakerNestedSandbox`, which Claude Code documents for unprivileged Docker, only avoids mounting a fresh `/proc` and does not change the seccomp denial. The "Claude Science" desktop app is a separate product with its own sandbox; Claude Code's documentation does not tie it to the `sandbox.*` settings, so it is not covered here.
 
 ### Adding support for a new agent
 

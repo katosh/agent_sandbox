@@ -93,6 +93,8 @@ Without an admin baseline, `~/.config/agent-sandbox/sandbox.conf` is the only co
 | [`MOUNT_GUARD_INTERVAL`](#mount_guard) | scalar | no | `5` (seconds) |
 | [`MOUNT_GUARD_REBIND`](#mount_guard) | scalar | no | `true` |
 | [`CODEX_INNER_SANDBOX`](#codex_inner_sandbox) | scalar | no | `auto` |
+| [`CLAUDE_INNER_SANDBOX`](#claude_inner_sandbox) | scalar | no | `auto` |
+| [`ALLOW_NESTED_SANDBOX`](#allow_nested_sandbox) | scalar | **ceiling** (an admin `false` cannot be turned on; env var ignored) | `false` |
 | [`SANDBOX_QUIET`](#sandbox_quiet) | scalar | no | `false` |
 | [`NETWORK_FILTER_MODE`](#network_filter_mode) | scalar | **harden-only** (user can only request equal or stricter) | `filtered` |
 | [`NETWORK_FILTER_FALLBACK`](#network_filter_fallback) | scalar | **harden-only** | `open` |
@@ -794,6 +796,45 @@ The private copy outlives a launch (it is kept while it is newer than your real 
 ```bash
 CODEX_INNER_SANDBOX=keep    # I know what I am doing: leave Codex's config alone
 CODEX_INNER_SANDBOX=off     # never use Codex's own sandbox
+```
+
+### `CLAUDE_INNER_SANDBOX`
+
+**Type** scalar · **Admin-enforced** no · **Default** `auto` · **Values** `auto` | `off` | `keep`
+
+Claude Code can run its Bash commands in a bubblewrap sandbox of its own: `sandbox.enabled` in its settings, off unless someone turned it on, for example with `/sandbox`. Inside agent-sandbox that sandbox cannot start by default, for the reason given under [`CODEX_INNER_SANDBOX`](#codex_inner_sandbox): bubblewrap needs `mount(2)` and `pivot_root(2)`, which the seccomp filter denies. The failure is `bwrap: Failed to make / slave: Operation not permitted`. With Claude Code's default `sandbox.failIfUnavailable: false` the command that triggered it fails and later commands run without Claude's sandbox; with `true` Claude Code exits at startup. The `claude` overlay therefore edits the **sandbox-private merged copy** of `settings.json` (`~/.claude/sandbox-config/settings.json`). Your real `~/.claude/settings.json` is never touched.
+
+| Value | What the overlay does |
+|---|---|
+| `auto` | `bwrap` backend with [`ALLOW_NESTED_SANDBOX`](#allow_nested_sandbox) on: `keep`. Otherwise (the default, and always on `firejail` and `landlock`): `off`. Any other backend: `keep`. |
+| `off` | Sets `sandbox.enabled` to `false` in the merged copy. A `sandbox` value that is not an object is replaced; the rest of the `sandbox` block (`excludedCommands`, ...) is kept. |
+| `keep` | Leaves `sandbox` as you wrote it. |
+
+The merged copy is rebuilt from your real file on every launch, so a launch never inherits another launch's choice. `auto` never switches Claude's sandbox on. agent-sandbox's confinement (filesystem, credential masking, seccomp, network filter) is unchanged and was the only thing confining Claude's commands in practice, since Claude's own sandbox could not start.
+
+**Limit: Claude Code's settings precedence is managed > command line > local > project > user.** The merged copy is user scope, so a project's `.claude/settings.local.json` or `.claude/settings.json` with `"sandbox": {"enabled": true}` (which `/sandbox` writes) still wins, and the failure above comes back for that project. Set `"sandbox": {"enabled": false}` in that project file, or turn on `ALLOW_NESTED_SANDBOX`. agent-sandbox never writes into a project's files. A `--settings` flag you pass to `claude` yourself also wins.
+
+```bash
+CLAUDE_INNER_SANDBOX=keep   # leave Claude's sandbox setting alone
+CLAUDE_INNER_SANDBOX=off    # never leave Claude's own sandbox on
+```
+
+### `ALLOW_NESTED_SANDBOX`
+
+**Type** scalar · **Admin-enforced** ceiling (an admin `false` cannot be turned on by a user config) · **Default** `false` · **Backend** `bwrap` only
+
+Opt in to **nested sandboxes**: a bubblewrap started inside the sandbox, such as Claude Code's own sandbox (`sandbox.enabled`) or Codex's. When `true`, the seccomp filter no longer denies `mount`, `umount2` and `pivot_root`, which is what a nested bubblewrap needs (measured with bubblewrap 0.9.0: with any one of the three still denied it fails, at `make / slave`, `pivot_root` and `unmount old root` in turn). Everything else stays denied, including the new mount API (`open_tree`, `move_mount`, `fsopen`, `fsconfig`, `fsmount`, `fspick`, `mount_setattr`). With `false` the filter is exactly what it was before.
+
+What this does and does not open is set out in [Nested sandboxes](reference/security.md#nested-sandboxes-opt-in): the agent can mount (tmpfs, proc, devpts, bind mounts, ...) inside user namespaces it creates, which is kernel attack surface, but the mounts set up by this sandbox are locked against it. It cannot detach them, make a read-only one writable, read a blocked path, or reach the session registry. Leave it off unless you need a program's own bubblewrap sandbox to work.
+
+- **Where it can be set:** `user.conf` or `conf.d`, which a sandboxed process cannot write. An environment variable is ignored, and the chaperon refuses to forward it into a Slurm job.
+- **Admin pin:** an admin config that sets `ALLOW_NESTED_SANDBOX=false` is a ceiling the user config cannot raise (a warning says so and the value is restored). An admin `true` is only a permission: a user may still set `false`.
+- **Takes effect at launch.** The filter is fixed when the sandbox starts; `reload` reports a change as a restart.
+- **`firejail` and `landlock`** cannot host a nested sandbox (firejail blocks user namespaces, landlock has no mount namespace). The setting has no effect there and a warning says so.
+- **Interplay:** with it on, `CLAUDE_INNER_SANDBOX=auto` leaves Claude's own sandbox as you set it. `CODEX_INNER_SANDBOX=auto` still prefers Codex's Landlock mode; set `CODEX_INNER_SANDBOX=keep` to let Codex use its own bubblewrap sandbox.
+
+```bash
+ALLOW_NESTED_SANDBOX=true   # in user.conf or a conf.d file
 ```
 
 ### `SUPPRESS_AGENT_WARNINGS`

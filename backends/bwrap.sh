@@ -789,7 +789,11 @@ backend_prepare() {
         _seccomp_skip="python3 is not on PATH (needed to generate the BPF filter)"
     else
         _SECCOMP_TMPFILE="$(mktemp "${TMPDIR:-/tmp}/bwrap-seccomp.XXXXXX")"
-        if python3 "$_seccomp_py" > "$_SECCOMP_TMPFILE" 2>/dev/null; then
+        # ALLOW_NESTED_SANDBOX (opt-in, default off): let a nested
+        # bubblewrap start by not denying mount, umount2 and pivot_root.
+        local -a _seccomp_args=()
+        _is_true "${ALLOW_NESTED_SANDBOX:-false}" && _seccomp_args+=(--allow-nested-sandbox)
+        if python3 "$_seccomp_py" "${_seccomp_args[@]+"${_seccomp_args[@]}"}" > "$_SECCOMP_TMPFILE" 2>/dev/null; then
             local _bpf_size
             _bpf_size="$(stat -c%s "$_SECCOMP_TMPFILE" 2>/dev/null || echo 0)"
             if (( _bpf_size >= 8 )); then
