@@ -647,6 +647,16 @@ backend_prepare() {
             BWRAP_ARGS+=(--dir "$_SESS_BASE")
         fi
 
+        # Same for an EXTRA_BLOCKED_PATHS directory under HOME: its
+        # `--tmpfs` mask is emitted after this remount (below), and bwrap
+        # cannot create the mount point on a read-only tmpfs HOME.
+        local _xb
+        for _xb in "${EXTRA_BLOCKED_PATHS[@]}"; do
+            if [[ -d "$_xb" && "$_xb" == "$HOME/"* ]]; then
+                BWRAP_ARGS+=(--dir "$_xb")
+            fi
+        done
+
         BWRAP_ARGS+=(--remount-ro "$HOME")
     fi
 
