@@ -2,7 +2,12 @@
 """generate-seccomp — Output a raw seccomp-bpf filter for bwrap --seccomp.
 
 Usage:
-    generate-seccomp.py > /tmp/bpf.bin
+    generate-seccomp.py [--allow-nested-sandbox] > /tmp/bpf.bin
+
+--allow-nested-sandbox (ALLOW_NESTED_SANDBOX=true, opt-in, default off)
+drops mount, umount2 and pivot_root from the denylist, which is what a
+nested bubblewrap needs (see "Nested sandboxes" below); everything else
+stays denied, the new mount API included.
 
 Generates a denylist BPF filter blocking dangerous syscalls (io_uring,
 userfaultfd, kexec) plus argument-filtered denials of ioctl(TIOCSTI)
@@ -134,6 +139,27 @@ AUDIT_ARCH_AARCH64 = 0xC00000B7
 #               move_mount instead.  Same CAP_SYS_ADMIN gating, same
 #               zero effect on HPC/ML workloads.
 #
+# === Nested sandboxes (ALLOW_NESTED_SANDBOX, opt-in) ===
+#
+# A program that runs its own bubblewrap sandbox inside this one (Claude
+# Code's sandbox, Codex's) needs mount, umount2 and pivot_root: its bwrap
+# makes `/` a slave mount, mounts a tmpfs, pivots into it and unmounts the
+# old root.  Measured with bubblewrap 0.9.0 on Linux 6.8: bwrap --unshare-
+# user --unshare-pid --ro-bind / / --dev /dev --proc /proc ... works with
+# exactly these three allowed and fails (at "make / slave", then "pivot_
+# root", then "unmount old root") with any one of them still denied.  The
+# new mount API (open_tree ... mount_setattr) is NOT needed and stays
+# denied.  With the flag off the filter is byte-identical to before.
+#
+# What this opens: inside a user namespace the caller creates, mount(2)
+# works on the filesystem types an unprivileged namespace may mount
+# (tmpfs, proc, devpts, overlayfs, bind and remount of its own mounts).
+# It cannot detach, ro->rw remount or see through the mounts it inherits
+# from this sandbox (the kernel locks them), and it gains no host access.
+# The cost is kernel attack surface: mount-path bugs in those filesystems,
+# reachable from an unprivileged user namespace.  See docs/reference/
+# security.md.
+#
 # reboot:       halts the machine.  CAP_SYS_BOOT-gated.
 #
 # swapon / swapoff:  swap-space manipulation.  CAP_SYS_ADMIN-gated.
@@ -259,6 +285,10 @@ _BLOCKED_SYSCALLS = {
 # We compare against the LOW 32 bits of args[1] only — see
 # SECCOMP_DATA_ARG1_LO above for why that is both necessary and
 # sufficient.
+# Dropped from the denylist by --allow-nested-sandbox: the minimum a nested
+# bubblewrap needs (see "Nested sandboxes" above).
+_NESTED_SANDBOX_SYSCALLS = ("mount", "umount2", "pivot_root")
+
 _IOCTL_DENY_REQUESTS = {
     "TIOCSTI":   0x5412,
     "TIOCLINUX": 0x541C,
@@ -350,6 +380,16 @@ def build_seccomp_bpf(blocked, audit_arch):
 
 
 def main():
+    allow_nested = False
+    for arg in sys.argv[1:]:
+        if arg == "--allow-nested-sandbox":
+            allow_nested = True
+        else:
+            # An unknown flag must not silently leave the filter at the
+            # default (or the caller believing it loosened it): refuse.
+            print(f"Error: unknown argument {arg!r}", file=sys.stderr)
+            sys.exit(2)
+
     machine = platform.machine()
     if machine == "x86_64":
         audit_arch = AUDIT_ARCH_X86_64
@@ -359,10 +399,13 @@ def main():
         print(f"Error: unsupported architecture {machine}", file=sys.stderr)
         sys.exit(1)
 
-    blocked = _BLOCKED_SYSCALLS.get(audit_arch, {})
+    blocked = dict(_BLOCKED_SYSCALLS.get(audit_arch, {}))
     if not blocked:
         print(f"Error: no blocked syscalls for {machine}", file=sys.stderr)
         sys.exit(1)
+    if allow_nested:
+        for name in _NESTED_SANDBOX_SYSCALLS:
+            blocked.pop(name, None)
 
     bpf = build_seccomp_bpf(blocked, audit_arch)
 

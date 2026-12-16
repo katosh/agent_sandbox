@@ -567,6 +567,30 @@ MOUNT_GUARD_REBIND=true
 # Codex is then confined by this sandbox alone, which is unchanged.
 CODEX_INNER_SANDBOX=auto
 
+# Claude Code's own sandbox (agents/claude/overlay.sh). Claude Code can
+# run its Bash commands in a bubblewrap sandbox of its own
+# (`sandbox.enabled` in its settings), which cannot start in here for
+# the same reason as Codex's: no mount(2) under seccomp (#103). The
+# overlay edits the sandbox-private merged settings.json, never the real
+# ~/.claude/settings.json:
+#   auto     (default) sandbox.enabled = false, unless ALLOW_NESTED_SANDBOX
+#            makes Claude's sandbox able to start (bwrap backend)
+#   off      sandbox.enabled = false
+#   keep     leave sandbox.enabled as the user wrote it
+# Claude is then confined by this sandbox alone, which is unchanged.
+CLAUDE_INNER_SANDBOX=auto
+
+# Nested sandboxes (bwrap backend only; opt-in, loosens seccomp). When
+# true, the seccomp filter no longer denies mount, umount2 and pivot_root,
+# which is what a bubblewrap started INSIDE the sandbox needs (Claude
+# Code's and Codex's own sandboxes). The new mount API stays denied, and
+# the mounts this sandbox set up stay locked against the nested process
+# (see docs/reference/security.md). Set in user.conf or conf.d only: an
+# environment variable is ignored, and an admin `false` is a pin the
+# user cannot undo. Takes effect at launch; `reload` reports a change as
+# a restart. No effect with the firejail and landlock backends (warned).
+ALLOW_NESTED_SANDBOX=false
+
 # Landlock ABI floor (landlock backend only). Empty means "use the
 # helper's defaults" — see backends/landlock-sandbox.py
 # DEFAULT_REQUIRED_ABI (currently 3) and the --hard-requirement flag
@@ -945,7 +969,7 @@ _CONFIG_SCALARS=(
     CHAPERON_LOG_LEVEL CHAPERON_LOG_RETAIN_DAYS
     LANDLOCK_REQUIRED_ABI LANDLOCK_HARD_REQUIREMENT
     MOUNT_GUARD MOUNT_GUARD_INTERVAL MOUNT_GUARD_REBIND
-    CODEX_INNER_SANDBOX
+    CODEX_INNER_SANDBOX CLAUDE_INNER_SANDBOX ALLOW_NESTED_SANDBOX
 )
 # Enforced arrays: user cannot remove admin-set entries (only add).
 # Consumed by _enforce_admin_policy (via _restore_enforced_array): every
@@ -1717,6 +1741,16 @@ _enforce_admin_scalars() {
             echo "WARNING: ${_label} weakened admin-enforced NETWORK_MAIL_BLOCK='${_ADMIN_NETWORK_MAIL_BLOCK}' to '${NETWORK_MAIL_BLOCK}' — restored." >&2
             NETWORK_MAIL_BLOCK="$_ADMIN_NETWORK_MAIL_BLOCK"
         fi
+    fi
+
+    # Nested sandboxes loosen seccomp, so an admin's explicit value is a
+    # ceiling: an admin `false` cannot be turned on by a user config layer
+    # (an admin `true` is only a permission, the user may still say false).
+    if [[ -n "${_ADMIN_ALLOW_NESTED_SANDBOX:-}" ]] \
+       && ! _is_true "$_ADMIN_ALLOW_NESTED_SANDBOX" \
+       && _is_true "${ALLOW_NESTED_SANDBOX:-false}"; then
+        echo "WARNING: ${_label} enabled ALLOW_NESTED_SANDBOX, which the admin config sets to '${_ADMIN_ALLOW_NESTED_SANDBOX}' — restored." >&2
+        ALLOW_NESTED_SANDBOX="$_ADMIN_ALLOW_NESTED_SANDBOX"
     fi
 
     # Mount guard: harden-only. Ordering: off < warn < repair < kill
@@ -3103,7 +3137,15 @@ _load_config_layers() {
         unset ALLOWED_PROJECT_PARENTS
         # Same for MOUNT_GUARD: only an explicit admin value is enforced.
         unset MOUNT_GUARD
+        # Same for ALLOW_NESTED_SANDBOX: only an explicit admin value pins it.
+        unset ALLOW_NESTED_SANDBOX
         _source_trusted_config "$_ADMIN_CONF"
+        if declare -p ALLOW_NESTED_SANDBOX &>/dev/null; then
+            _ADMIN_ALLOW_NESTED_SANDBOX="$ALLOW_NESTED_SANDBOX"
+        else
+            _ADMIN_ALLOW_NESTED_SANDBOX=""
+            ALLOW_NESTED_SANDBOX=false
+        fi
         if declare -p MOUNT_GUARD &>/dev/null; then
             _ADMIN_MOUNT_GUARD="$MOUNT_GUARD"
         else
@@ -4241,7 +4283,8 @@ _sess_dump_launch_config() {
                   NETWORK_MAIL_BLOCK NETWORK_BLOCKLIST NETWORK_BLOCKLIST_EXCEPT \
                   SANDBOX_NPROC_LIMIT DEVICES DEVICES_BLACKLIST BLOCKED_ENV_VARS \
                   BLOCKED_ENV_PATTERNS ALLOWED_ENV_VARS HIDE_FROM_SANDBOX \
-                  ENABLED_AGENTS HOME_SEEDED_FILES SANDBOX_MODULES; do
+                  ENABLED_AGENTS HOME_SEEDED_FILES SANDBOX_MODULES \
+                  ALLOW_NESTED_SANDBOX; do
             # Attribute flags (exported or not) are not configuration:
             # compare the values only.
             printf '%s\x1f%s\n' "$_n" "$(declare -p "$_n" 2>/dev/null | tr '\n' ' ' \
@@ -5583,6 +5626,13 @@ _warn_backend_feature_gaps() {
         firejail)
             if _is_true "${BIND_DEV_PTS:-false}"; then
                 echo "WARNING: BIND_DEV_PTS has no effect with the firejail backend (--private-dev mounts its own devpts)." >&2
+            fi
+            ;;
+    esac
+    case "${SANDBOX_BACKEND:-}" in
+        landlock|firejail)
+            if _is_true "${ALLOW_NESTED_SANDBOX:-false}"; then
+                echo "WARNING: ALLOW_NESTED_SANDBOX has no effect with the ${SANDBOX_BACKEND} backend (it cannot host a nested sandbox); a program's own bubblewrap sandbox will still fail to start." >&2
             fi
             ;;
     esac
