@@ -6,9 +6,12 @@
 # across multiple sandboxes on the same or different machines sharing
 # an NFS home directory.
 #
-# Log directory:  ${XDG_STATE_HOME:-~/.local/state}/agent-sandbox/chaperon/
+# Log directory:  <project>/.sandbox-state/chaperon/ (bwrap/firejail with a
+#                 project dir), else
+#                 ${XDG_STATE_HOME:-~/.local/state}/agent-sandbox/chaperon/
 # Log filename:   <hostname>_<PID>_<ISO-timestamp>.log
-# Retention:      Configurable via CHAPERON_LOG_RETAIN_DAYS (default: 7)
+# Retention:      CHAPERON_LOG_RETAIN_DAYS (default: 7) plus a 50 MiB cap,
+#                 applied to either location
 #
 # Usage (sourced by chaperon.sh):
 #   source logging.sh
@@ -134,10 +137,12 @@ chaperon_log_init() {
     }
     chmod 600 "$_CHAPERON_LOG_FILE" 2>/dev/null || true
 
-    # Prune old logs (non-blocking, best-effort).
-    # Only prune the NFS log dir, not the FIFO-dir fallback.
-    local _nfs_log_dir="${XDG_STATE_HOME:-$HOME/.local/state}/agent-sandbox/chaperon"
-    if [[ "$_CHAPERON_LOG_DIR" == "$_nfs_log_dir" ]]; then
+    # Prune old logs (non-blocking, best-effort) in either real log
+    # location: the XDG dir and the project's .sandbox-state/chaperon
+    # (#105: that guard used to match only the XDG dir, so bwrap/firejail
+    # logs under the project were never pruned despite the documented
+    # retention). The FIFO-dir fallback is removed at exit, not pruned.
+    if [[ -z "$fifo_dir" || "$_CHAPERON_LOG_DIR" != "$fifo_dir" ]]; then
         _chaperon_log_prune "$retain_days" &
         disown $! 2>/dev/null || true
     fi
@@ -223,32 +228,27 @@ _chaperon_log_prune() {
 
     # Phase 2: size-based pruning (oldest first)
     # Sum all log file sizes; if over cap, delete oldest until under.
-    local total_bytes=0
-    local -a files_by_age=()
+    # (Parsed with read, not a cut per file: this can be hundreds of
+    # files on a slow filesystem.)
+    local total_bytes=0 _mtime _size _path
+    local -a sizes=() paths=()
 
-    while IFS= read -r -d '' entry; do
-        files_by_age+=("$entry")
+    while IFS=$'\t' read -r -d '' _mtime _size _path; do
+        sizes+=("$_size")
+        paths+=("$_path")
+        total_bytes=$(( total_bytes + _size ))
     done < <(find "$_CHAPERON_LOG_DIR" -maxdepth 1 -name '*.log' -type f \
         -printf '%T@\t%s\t%p\0' 2>/dev/null | sort -z -n)
 
-    # Calculate total size
-    for entry in "${files_by_age[@]}"; do
-        local size
-        size="$(echo "$entry" | cut -f2)"
-        total_bytes=$(( total_bytes + size ))
-    done
-
     # Remove oldest until under cap
-    for entry in "${files_by_age[@]}"; do
+    local i
+    for (( i = 0; i < ${#paths[@]}; i++ )); do
         if (( total_bytes <= max_total_bytes )); then
             break
         fi
-        local size filepath
-        size="$(echo "$entry" | cut -f2)"
-        filepath="$(echo "$entry" | cut -f3)"
         # Don't delete the current session's log
-        [[ "$filepath" == "$_CHAPERON_LOG_FILE" ]] && continue
-        rm -f "$filepath" 2>/dev/null || true
-        total_bytes=$(( total_bytes - size ))
+        [[ "${paths[i]}" == "$_CHAPERON_LOG_FILE" ]] && continue
+        rm -f -- "${paths[i]}" 2>/dev/null || true
+        total_bytes=$(( total_bytes - sizes[i] ))
     done
 }

@@ -222,14 +222,15 @@ At startup, the chaperon prunes old logs in the background (non-blocking):
 1. **Age-based**: Log files older than `CHAPERON_LOG_RETAIN_DAYS` are deleted.
 2. **Size-based**: If total log size exceeds 50 MiB, the oldest files are removed first (the current session's log is never deleted).
 
-This prevents unbounded accumulation on shared NFS home directories even with many concurrent sandboxes across machines.
+This applies to both log locations: `$project_dir/.sandbox-state/chaperon/` (bwrap/firejail with a project directory) and `~/.local/state/agent-sandbox/chaperon/` (landlock, or no project directory). Only `*.log` files directly inside that directory are considered; `.sandbox-state/slurm-logs/` is never pruned. This prevents unbounded accumulation on shared NFS directories even with many concurrent sandboxes across machines. The FIFO-directory fallback log is removed with the FIFO directory at exit.
 
 ### Debugging a Dead Chaperon
 
 When a chaperon dies unexpectedly, the log file persists (it is not in the ephemeral FIFO directory). To investigate:
 
 ```bash
-# Find recent chaperon logs
+# Find recent chaperon logs (on bwrap/firejail with a project dir they are
+# in <project>/.sandbox-state/chaperon/ instead)
 ls -lt ~/.local/state/agent-sandbox/chaperon/
 
 # Check the last entries of a specific session

@@ -734,7 +734,7 @@ Override per-session via env: `SLURM_SCOPE=session agent-sandbox claude`.
 
 **Type** scalar · **Admin-enforced** no · **Default** `info`
 
-Verbosity of the chaperon's per-session log file (one file per sandbox session at `~/.local/state/agent-sandbox/chaperon/<hostname>_<PID>_<timestamp>.log`).
+Verbosity of the chaperon's per-session log file (one file per sandbox session, `<hostname>_<PID>_<timestamp>.log`, in `<project>/.sandbox-state/chaperon/` on bwrap/firejail or `~/.local/state/agent-sandbox/chaperon/` otherwise).
 
 | Level | What lands in the log |
 |---|---|
@@ -747,7 +747,7 @@ Verbosity of the chaperon's per-session log file (one file per sandbox session a
 
 **Type** scalar (integer) · **Admin-enforced** no · **Default** `7`
 
-How many days of chaperon logs to keep. Older logs are pruned at each chaperon startup. A total size cap of 50 MiB is also enforced (oldest-first deletion when exceeded). Filenames include the hostname for NFS-safe uniqueness across machines.
+How many days of chaperon logs to keep. Older logs are pruned at each chaperon startup. A total size cap of 50 MiB is also enforced (oldest-first deletion when exceeded). This applies wherever the log is written: `<project>/.sandbox-state/chaperon/` on bwrap/firejail, `~/.local/state/agent-sandbox/chaperon/` otherwise. The Slurm job output under `.sandbox-state/slurm-logs/` is not a chaperon log and is never pruned. Filenames include the hostname for NFS-safe uniqueness across machines.
 
 ---
 

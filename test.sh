@@ -4816,6 +4816,133 @@ fi
 rm -rf "$_l1_base"
 unset -f _l1_run
 
+# 6.5a3. The per-launch purge of planted entries (#105) must not cost a
+# stat per retained file, must still purge, and the chaperon log retention
+# must apply to the project-dir log location. Sourced-lib cases with their
+# own user-data dir and project (sandbox-lib.sh re-derives HOME).
+_s105_t="$(mktemp -d)"; trap_rm_dir "$_s105_t"
+_s105_lib() {   # run a snippet with the libs loaded; $1=snippet
+    (
+        export _SANDBOX_LIB_NO_INIT=1
+        source "$SCRIPT_DIR/sandbox-lib.sh" 2>/dev/null
+        _USER_DATA_DIR="$_s105_t/ud"; mkdir -p "$_USER_DATA_DIR"
+        _STATE_SCAN_SLACK=1
+        eval "$1"
+    ) 2>&1
+}
+_s105_fix='
+    P="$_s105_t/proj"; S="$P/.sandbox-state"; V="$_s105_t/victim"
+    rm -rf "$P" "$V" "$_USER_DATA_DIR"/.state-scan; mkdir -p "$V" "$S/chaperon" "$S/slurm-logs"
+    echo secret > "$V/secret"
+    for d in $(seq 1 40); do mkdir "$S/slurm-logs/job$d"; : > "$S/slurm-logs/job$d/out"; done
+    _prepare_sandbox_state_dir "$P" bwrap >/dev/null 2>&1      # first, full scan: writes the stamp
+    read -rt 2.5 <> <(:) || true               # age the fixture past the 1 s slack
+'
+# S105a: after a clean scan, a launch makes no tree-wide find that stats
+# every regular file (-links), whatever the retained history.
+_s105_out="$(_s105_lib "$_s105_fix"'
+    finds="$_s105_t/finds"; : > "$finds"
+    find() { printf "%s\n" "$*" >> "$finds"; command find "$@"; }
+    _prepare_sandbox_state_dir "$P" bwrap >/dev/null 2>&1
+    echo "treewide_links=$(grep -c -- "-links +1" "$finds" | tr -d " ") max_roots_with_links=$(grep -- "-links +1" "$finds" | grep -c -- "-maxdepth 1" | tr -d " ")"
+    echo "full_walk_stats_files=$(grep -- "-links +1" "$finds" | grep -vc -- "-maxdepth 1" | tr -d " ")"
+')"
+if [[ "$_s105_out" == *"full_walk_stats_files=0"* ]]; then
+    pass "S105a: a launch after a clean scan does not stat every retained file (hard-link check limited to changed directories)"
+else
+    fail "S105a: launch still stats the whole retained tree" "$_s105_out"
+fi
+# S105b: planted symlink, hard link, fifo (mtimes forged back) are purged
+# by the stamped scan; unplanted logs and the link target survive.
+_s105_out="$(_s105_lib "$_s105_fix"'
+    ln -s "$V/secret" "$S/slurm-logs/job7/evil"
+    ln "$V/secret" "$S/slurm-logs/job8/hard"
+    mkfifo "$S/slurm-logs/job9/fifo"
+    touch -h -d "3 days ago" "$S/slurm-logs/job7/evil" "$S/slurm-logs/job8/hard" 2>/dev/null
+    touch -d "3 days ago" "$S/slurm-logs/job7" "$S/slurm-logs/job8" "$S/slurm-logs/job9" "$S/slurm-logs"
+    _prepare_sandbox_state_dir "$P" bwrap >/dev/null 2>&1
+    for f in job7/evil job8/hard job9/fifo; do [[ -e "$S/slurm-logs/$f" || -L "$S/slurm-logs/$f" ]] && echo "SURVIVED $f"; done
+    [[ -f "$S/slurm-logs/job1/out" && -f "$S/slurm-logs/job40/out" ]] || echo "LOST a real log"
+    [[ "$(cat "$V/secret")" == secret ]] || echo "TARGET CHANGED"
+    echo done
+')"
+if [[ "$_s105_out" == "done" ]]; then
+    pass "S105b: stamped scan still purges a planted symlink, hard link and fifo (forged mtimes), keeps real logs"
+else
+    fail "S105b: planted entries survived or logs lost" "$_s105_out"
+fi
+# S105c: an untrusted stamp (future, garbage) or a landlock launch means
+# a full scan; a hard link older than a valid stamp is then still found.
+_s105_out="$(_s105_lib "$_s105_fix"'
+    ln "$V/secret" "$S/slurm-logs/job3/old-hard"
+    read -rt 2.5 <> <(:) || true
+    st="$(find "$_USER_DATA_DIR/.state-scan" -type f 2>/dev/null | head -1)"
+    [[ -n "$st" ]] || { echo "no scan stamp: every launch walks and stats the whole tree"; exit 0; }
+    # valid stamp "now": the old hard link is outside the incremental window
+    printf "%s\n" "$(printf "%(%s)T" -1)" > "$st"
+    _prepare_sandbox_state_dir "$P" bwrap >/dev/null 2>&1
+    [[ -e "$S/slurm-logs/job3/old-hard" ]] && echo "valid-stamp: kept (expected, incremental)" || echo "valid-stamp: PURGED"
+    # future stamp: untrusted, full scan
+    printf "%s\n" "$(( $(printf "%(%s)T" -1) + 999999 ))" > "$st"
+    _prepare_sandbox_state_dir "$P" bwrap >/dev/null 2>&1
+    [[ -e "$S/slurm-logs/job3/old-hard" ]] && echo "future-stamp: SURVIVED" || echo "future-stamp: purged"
+    # garbage stamp
+    ln "$V/secret" "$S/slurm-logs/job4/old-hard"; read -rt 2.5 <> <(:) || true
+    echo garbage > "$st"
+    _prepare_sandbox_state_dir "$P" bwrap >/dev/null 2>&1
+    [[ -e "$S/slurm-logs/job4/old-hard" ]] && echo "garbage-stamp: SURVIVED" || echo "garbage-stamp: purged"
+    # an incremental walk that fails (find without -newerct) falls back to a full scan
+    ln "$V/secret" "$S/slurm-logs/job5/old-hard"; read -rt 2.5 <> <(:) || true
+    find() { [[ "$*" == *-newerct* ]] && return 1; command find "$@"; }
+    _prepare_sandbox_state_dir "$P" bwrap >/dev/null 2>&1
+    unset -f find
+    [[ -e "$S/slurm-logs/job5/old-hard" ]] && echo "failed-walk: SURVIVED" || echo "failed-walk: purged"
+    # a landlock launch deletes the stamp
+    _prepare_sandbox_state_dir "$P" landlock >/dev/null 2>&1
+    [[ -e "$st" ]] && echo "landlock: stamp KEPT" || echo "landlock: stamp removed"
+')"
+_s105_want=$'valid-stamp: kept (expected, incremental)\nfuture-stamp: purged\ngarbage-stamp: purged\nfailed-walk: purged\nlandlock: stamp removed'
+if [[ "$_s105_out" == "$_s105_want" ]]; then
+    pass "S105c: untrusted stamps (future, garbage), a failed incremental walk and landlock launches force a full scan"
+else
+    fail "S105c: stamp handling" "$_s105_out"
+fi
+# S105d: chaperon log retention applies in the project-dir location
+# (age + size cap), leaves slurm-logs and non-logs alone, never follows a
+# symlink named *.log.
+_s105_out="$(
+    P="$_s105_t/cproj"; S="$P/.sandbox-state"; V="$_s105_t/cvictim"
+    rm -rf "$P" "$V"; mkdir -p "$V" "$S/chaperon" "$S/slurm-logs" "$P"
+    echo keep > "$V/target.log"
+    : > "$S/chaperon/old_1.log";   touch -d "30 days ago" "$S/chaperon/old_1.log"
+    : > "$S/chaperon/fresh_1.log"
+    : > "$S/chaperon/note.txt";    touch -d "30 days ago" "$S/chaperon/note.txt"
+    ln -s "$V/target.log" "$S/chaperon/link.log"; touch -h -d "30 days ago" "$S/chaperon/link.log" 2>/dev/null
+    : > "$S/slurm-logs/job.out";   touch -d "30 days ago" "$S/slurm-logs/job.out"
+    for n in a b c; do truncate -s 30M "$S/chaperon/big_$n.log"; done
+    touch -d "10 hours ago" "$S/chaperon/big_a.log"; touch -d "5 hours ago" "$S/chaperon/big_b.log"; touch -d "1 hour ago" "$S/chaperon/big_c.log"
+    (
+        export SANDBOX_BACKEND=bwrap CHAPERON_LOG_RETAIN_DAYS=7
+        source "$SCRIPT_DIR/chaperon/handlers/_handler_lib.sh" 2>/dev/null
+        source "$SCRIPT_DIR/chaperon/logging.sh"
+        chaperon_log_init "$P" "$_s105_t/fifo-none" >/dev/null 2>&1
+        for _ in $(seq 1 50); do [[ ! -e "$S/chaperon/old_1.log" ]] && break; read -rt 0.2 <> <(:) || true; done
+        for _ in $(seq 1 25); do [[ ! -e "$S/chaperon/big_b.log" ]] && break; read -rt 0.2 <> <(:) || true; done
+    ) 2>/dev/null
+    for f in old_1 fresh_1 big_a big_b big_c; do [[ -e "$S/chaperon/$f.log" ]] && echo -n "$f " || echo -n "-$f "; done
+    [[ -e "$S/chaperon/note.txt" ]] && echo -n "note.txt "
+    [[ -e "$S/slurm-logs/job.out" ]] && echo -n "slurm-logs/job.out "
+    [[ "$(cat "$V/target.log" 2>/dev/null)" == keep ]] && echo -n "target-intact "
+    ls "$S/chaperon"/*_[0-9]*_*Z.log >/dev/null 2>&1 && echo -n "session-log"
+)"
+_s105_want="-old_1 fresh_1 -big_a -big_b big_c note.txt slurm-logs/job.out target-intact session-log"
+if [[ "${_s105_out% }" == "$_s105_want" ]]; then
+    pass "S105d: chaperon log retention runs for the project-dir location (age, size cap); slurm-logs, non-logs and symlink targets untouched"
+else
+    fail "S105d: chaperon log prune in .sandbox-state/chaperon" "got: [$_s105_out] want: [$_s105_want]"
+fi
+unset -f _s105_lib; unset _s105_fix _s105_t _s105_out _s105_want
+
 # 6.5b. Backend-side RO overlay: from inside the sandbox, writing
 # under .sandbox-state/ must fail on bwrap/firejail; landlock
 # silently allows (documented feature gap). sandbox-exec.sh creates
