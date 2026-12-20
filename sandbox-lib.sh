@@ -4464,12 +4464,18 @@ _sess_prune() {
     return 0
 }
 
+# Another host's session cannot be probed. Its chaperon touches the record
+# directory hourly (chaperon.sh, _chaperon_heartbeat); one that has not been
+# touched for 30 days belongs to a session that ended without cleaning up
+# (a killed job, a rebooted node) and is removed.
+_SESS_STALE_MIN=43200
+
 # _sess_live_ids BASE — print the ids of live sessions, oldest first;
 # dead and invalid records are pruned on the way. A record that cannot be
 # read may belong to a running session, so it is skipped and kept.
 _sess_live_ids() {
     local _b="$1" _d _rc
-    local -a _rows=()
+    local -a _rows=() _foreign=()
     [[ -d "$_b" && ! -L "$_b" && -O "$_b" ]] || return 0
     for _d in "$_b"/*; do
         [[ -d "$_d" ]] || continue
@@ -4486,8 +4492,21 @@ _sess_live_ids() {
             _rows+=("${_SESS[started]} ${_SESS[id]}")
         elif [[ $_rc -eq 1 ]]; then
             _sess_rm_dir "$_d" || true
+        elif [[ $_rc -eq 2 ]]; then
+            _foreign+=("$_d")
         fi
     done
+    # One find for all of them: the registry can sit on NFS, where a fork
+    # per record is what made launches slow (#104).
+    if (( ${#_foreign[@]} > 0 )); then
+        local -A _stale=()
+        while IFS= read -r -d '' _d; do
+            _stale["${_d##*/}"]=1
+        done < <(find "$_b" -mindepth 1 -maxdepth 1 -type d -mmin "+$_SESS_STALE_MIN" -print0 2>/dev/null)
+        for _d in "${_foreign[@]}"; do
+            [[ -z "${_stale[${_d##*/}]:-}" ]] || _sess_rm_dir "$_d" || true
+        done
+    fi
     if (( ${#_rows[@]} > 0 )); then
         printf '%s\n' "${_rows[@]}" | sort -n -s -k1,1 | cut -d' ' -f2
     fi

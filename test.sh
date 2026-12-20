@@ -7581,13 +7581,14 @@ fi
 if has_mount_ns; then
     _ml_secret="$_ml_proj/.test-mr-secret-$$"; _ml_hid="$_ml_proj/.test-mr-hidden-$$"
     _ml_go="$_ml_proj/.test-mr-go-$$"; _ml_ready="$_ml_proj/.test-mr-ready-$$"
+    _ml_done="$_ml_proj/.test-mr-done-$$"
     _ml_state="$_ml_proj/.sandbox-state"; _ml_stash="$_ml_proj/.test-mr-state-$$"
     _ml_conf="$HOME/.config/agent-sandbox/conf.d/zz-test-mountrepair-$$.conf"
-    _TEST_TEMP_FILES+=("$_ml_conf" "$_ml_secret" "$_ml_go" "$_ml_ready"); trap_rm_path "$_ml_hid"; trap_rm_path "$_ml_hid.moved"
+    _TEST_TEMP_FILES+=("$_ml_conf" "$_ml_secret" "$_ml_go" "$_ml_ready" "$_ml_done"); trap_rm_path "$_ml_hid"; trap_rm_path "$_ml_hid.moved"
     mkdir -p "$HOME/.config/agent-sandbox/conf.d" "$_ml_hid"
     printf '[[ "$_PROJECT_DIR" == "%s" ]] || return 0\nBLOCKED_FILES+=("%s")\nEXTRA_BLOCKED_PATHS+=("%s")\n' \
         "$_ml_proj" "$_ml_secret" "$_ml_hid" > "$_ml_conf"
-    echo "ML-SECRET" > "$_ml_secret"; echo "ML-HIDDEN" > "$_ml_hid/h"; rm -f "$_ml_go" "$_ml_ready"
+    echo "ML-SECRET" > "$_ml_secret"; echo "ML-HIDDEN" > "$_ml_hid/h"; rm -f "$_ml_go" "$_ml_ready" "$_ml_done"
     # Inside: wait for the guard, signal ready, wait for the host's
     # detach, then poll until all three are protected again.
     MOUNT_GUARD=repair MOUNT_GUARD_INTERVAL=1 timeout 90 "$SANDBOX_EXEC" --backend "$CURRENT_BACKEND" \
@@ -7608,7 +7609,10 @@ if has_mount_ns; then
             [[ -n "$m1" ]] && { { echo x > "$1"; } 2>/dev/null || echo "MASKED-FILE"; }
             [[ -n "$m2" ]] && { touch "$2/new" 2>/dev/null; [[ -e "$2/h2" ]] || echo "MASKED-DIR"; }
             [[ -n "$m3" ]] && echo "RO-STATE"
-            true' _ "$_ml_secret" "$_ml_hid" "$_ml_go" "$_ml_ready" "$_ml_state" \
+            # The guard reports after it repairs, to the launcher'"'"'s stderr:
+            # stay alive until the host has read the reports.
+            for i in $(seq 1 200); do [[ -e "$6" ]] && break; sleep 0.1; done
+            true' _ "$_ml_secret" "$_ml_hid" "$_ml_go" "$_ml_ready" "$_ml_state" "$_ml_done" \
         >"$_ml_tmp/r.out" 2>"$_ml_tmp/r.err" &
     _ml_l=$!
     for _i in $(seq 1 300); do [[ -e "$_ml_ready" ]] && break; sleep 0.2; done
@@ -7620,6 +7624,18 @@ if has_mount_ns; then
             cp -a "$_ml_stash" "$_ml_state"; _ml_detached=1
         fi
         touch "$_ml_go"
+        _ml_want=("$_ml_secret")
+        is_firejail || _ml_want+=("$_ml_hid")
+        [[ -n "$_ml_detached" ]] && _ml_want+=("$_ml_state")
+        for _i in $(seq 1 150); do
+            _ml_seen=0
+            for _p in "${_ml_want[@]}"; do
+                grep -qF "at $_p (" "$_ml_tmp/r.err" && _ml_seen=$((_ml_seen + 1))
+            done
+            [[ $_ml_seen -eq ${#_ml_want[@]} ]] && break
+            sleep 0.1
+        done
+        touch "$_ml_done"
     fi
     wait "$_ml_l"; _ml_rc=$?
     if [[ -n "$_ml_detached" ]]; then rm -rf "$_ml_state"; mv "$_ml_stash" "$_ml_state"; fi
@@ -8636,6 +8652,36 @@ else
     fail "LR04d: unreadable session record" "got: $_lr_out"
 fi
 
+# LR04e. Records of other hosts cannot be probed: one untouched for 30 days
+# is removed (one find for all of them), a touched or recent one stays, and
+# a live session of this host stays however old its directory is.
+_lr_t="$(mktemp -d)"; trap_rm_dir "$_lr_t"
+_lr_out="$(
+    export _SANDBOX_LIB_NO_INIT=1
+    source "$SCRIPT_DIR/sandbox-lib.sh" 2>/dev/null
+    b="$_lr_t/sessions"; mkdir -m 700 "$b"
+    mk() {   # ID HOST PID START AGE
+        mkdir -m 700 "$b/$1"
+        printf '%s\n' "id=$1" "host=$2" "launcher_pid=$3" "launcher_start=$4" \
+            started=1 project=/p backend=bwrap version=1 > "$b/$1/session"
+        touch -d "$5" "$b/$1"
+    }
+    mk aaaaaaa1 other-host 1 1 "31 days ago"
+    mk aaaaaaa2 other-host 1 1 "31 days ago"
+    mk bbbbbbbb other-host 1 1 "29 days ago"
+    mk cccccccc "$(_sess_host)" $$ "$(_proc_starttime $$)" "40 days ago"
+    n="$_lr_t/finds"; : > "$n"
+    find() { echo x >> "$n"; command find "$@"; }
+    echo "live=$(_sess_live_ids "$b" | tr '\n' ' ')"
+    echo "finds=$(wc -l < "$n" | tr -d ' ') left=$(cd "$b" && echo *)"
+)" 2>&1
+_lr_want=$'live=cccccccc \nfinds=1 left=bbbbbbbb cccccccc'
+if [[ "$_lr_out" == "$_lr_want" ]]; then
+    pass "LR04e: other hosts' records untouched for 30 days are pruned with one find; live and recent ones stay"
+else
+    fail "LR04e: stale record pruning" "got: $_lr_out"
+fi
+
 # LR05/LR06 need a real bwrap namespace with unprivileged user namespaces.
 if is_bwrap && command -v python3 >/dev/null 2>&1 && [[ -f "$SCRIPT_DIR/backends/mount-repair.py" ]] \
    && bwrap --ro-bind / / true >/dev/null 2>&1; then
@@ -8755,6 +8801,33 @@ if is_bwrap && command -v python3 >/dev/null 2>&1 && [[ -f "$SCRIPT_DIR/backends
         pass "LR05d: an EXTRA_BLOCKED_PATHS dir under a restricted HOME is masked and HOME stays read-only"
     else
         fail "LR05d: EXTRA_BLOCKED_PATHS under restricted HOME" "$_lr_out"
+    fi
+
+    # LR05e. The chaperon of a running session touches its record, so other
+    # hosts do not prune a long-running one.
+    _lr_t="$(mktemp -d)"; trap_rm_dir "$_lr_t"
+    mkdir -m 700 "$_lr_t/xdg"
+    XDG_RUNTIME_DIR="$_lr_t/xdg" CHAPERON_HEARTBEAT_SECS=1 timeout 60 "$SANDBOX_EXEC" --backend bwrap \
+        --project-dir "$PROJECT_DIR" -- bash -c 'sleep 30' >/dev/null 2>&1 &
+    _lr_l=$!
+    _lr_rec=""
+    for _i in $(seq 1 100); do
+        _lr_rec="$(compgen -G "$_lr_t/xdg/agent-sandbox/sessions/*/session" | head -1)"
+        [[ -n "$_lr_rec" ]] && break; sleep 0.2
+    done
+    _lr_fresh=""
+    if [[ -n "$_lr_rec" ]]; then
+        sleep 2; touch -d "40 days ago" "${_lr_rec%/session}"
+        for _i in $(seq 1 100); do
+            [[ -z "$(find "${_lr_rec%/session}" -maxdepth 0 -mmin +60 2>/dev/null)" ]] && { _lr_fresh=1; break; }
+            sleep 0.2
+        done
+    fi
+    kill "$_lr_l" 2>/dev/null; wait "$_lr_l" 2>/dev/null
+    if [[ -n "$_lr_fresh" ]]; then
+        pass "LR05e: a running session's chaperon keeps its record fresh"
+    else
+        fail "LR05e: session record not refreshed" "record=[$_lr_rec]"
     fi
 
     # LR06. End to end: a running sandbox gets two directories added
