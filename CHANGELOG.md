@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Fixed
+
+- **A launch no longer dies when another session's record cannot be read (#108).** On a shared file system a record replaced or removed by another host can fail mid-read (`Stale file handle`), and the launcher then exited with `_line: unbound variable` before the command ran. The read is now retried once, and a record that still cannot be read is left alone: it may belong to a running session, so it is neither pruned nor rewritten. Records that read fine but are invalid are pruned as before.
+
 ## [0.19.0] - 2026-12-16
 
 ### Added
