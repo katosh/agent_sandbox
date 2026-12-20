@@ -289,6 +289,24 @@ finally:
     fi
 }
 
+# ── Session heartbeat ────────────────────────────────────────────
+# Launches on other hosts cannot tell whether this session is alive; they
+# remove its record once the directory has been untouched for 30 days
+# (sandbox-lib.sh, _sess_live_ids). Touch it at most hourly.
+_CHAPERON_BEAT_SECS="${CHAPERON_HEARTBEAT_SECS:-3600}"
+[[ "$_CHAPERON_BEAT_SECS" =~ ^[1-9][0-9]{0,5}$ ]] || _CHAPERON_BEAT_SECS=3600
+_chaperon_last_beat=0
+_chaperon_heartbeat() {
+    [[ -n "$_CHAPERON_SESSION_DIR" ]] || return 0
+    local _now
+    printf -v _now '%(%s)T' -1
+    (( _now - _chaperon_last_beat >= _CHAPERON_BEAT_SECS )) || return 0
+    _chaperon_last_beat=$_now
+    if [[ -d "$_CHAPERON_SESSION_DIR" && ! -L "$_CHAPERON_SESSION_DIR" && -O "$_CHAPERON_SESSION_DIR" ]]; then
+        touch -c -- "$_CHAPERON_SESSION_DIR" 2>/dev/null || true
+    fi
+}
+
 # ── Main loop ────────────────────────────────────────────────────
 
 while true; do
@@ -296,6 +314,7 @@ while true; do
         _chaperon_reload_requested=false
         _chaperon_load_view
     fi
+    _chaperon_heartbeat
     # Read next request with a timeout. If no request arrives within
     # 5 seconds, check if the parent is still alive. This handles the
     # case where PR_SET_PDEATHSIG doesn't fire (e.g., reparenting).

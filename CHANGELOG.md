@@ -9,6 +9,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ### Fixed
 
+- **Session records left by other hosts are pruned.** A session that ended without cleaning up (a killed job, a rebooted node) left its record for good when the registry is the shared `~/.local/state` fallback, and every later launch read it again. The chaperon now touches its session's record directory hourly, and a launch removes another host's record once it has been untouched for 30 days. A session of an earlier version has no such heartbeat: if it runs on another host for more than 30 days, it can drop out of `sessions` and `reload`; its sandbox restrictions are unaffected.
+
 - **A launch no longer dies when another session's record cannot be read (#108).** On a shared file system a record replaced or removed by another host can fail mid-read (`Stale file handle`), and the launcher then exited with `_line: unbound variable` before the command ran. The read is now retried once, and a record that still cannot be read is left alone: it may belong to a running session, so it is neither pruned nor rewritten. Records that read fine but are invalid are pruned as before.
 
 ## [0.19.0] - 2026-12-16
