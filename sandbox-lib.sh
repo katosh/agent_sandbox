@@ -4156,16 +4156,30 @@ _sess_new_id() {
     printf '%s' "$_i"
 }
 
+# _sess_slurp FILE — read a record file into the array _SESS_LINES. The
+# registry can sit on a network file system, where a file another host
+# replaces or removes fails mid-read (ESTALE, #108). A `read` loop cannot
+# tell that from end of file, so read with `cat`, which reports it; retry
+# once. Returns 2 if the file could not be read.
+_sess_slurp() {
+    local _c
+    _c="$(cat -- "$1" 2>/dev/null)" || _c="$(cat -- "$1" 2>/dev/null)" || return 2
+    mapfile -t _SESS_LINES <<< "$_c"
+}
+
 # _sess_set KEY=VALUE... — merge into $_SESS_DIR/session (atomic).
 _sess_set() {
     [[ -n "${_SESS_DIR:-}" && -d "$_SESS_DIR" ]] || return 1
     local -A _kv=()
     local _line _a _k _v _tmp="$_SESS_DIR/.session.$$"
+    local -a _SESS_LINES=()
     if [[ -f "$_SESS_DIR/session" ]]; then
-        while IFS= read -r _line || [[ -n "$_line" ]]; do
+        # Never rewrite a record from a partial read.
+        _sess_slurp "$_SESS_DIR/session" || return 1
+        for _line in "${_SESS_LINES[@]}"; do
             [[ "$_line" == *=* ]] || continue
             _kv["${_line%%=*}"]="${_line#*=}"
-        done < "$_SESS_DIR/session"
+        done
     fi
     for _a in "$@"; do
         _k="${_a%%=*}"; _v="${_a#*=}"
@@ -4377,17 +4391,20 @@ _sess_guard_exit() {
 }
 
 # _sess_read DIR — parse and validate one record into _SESS.
+# 0 valid; 1 invalid; 2 the file could not be read (state unknown).
 _sess_read() {
     local _d="$1" _line _k _v _id="${1##*/}"
+    local -a _SESS_LINES=()
     _SESS=()
     [[ "$_id" =~ ^[0-9a-f]{8}$ && -d "$_d" && ! -L "$_d" && -O "$_d" \
        && -f "$_d/session" && ! -L "$_d/session" ]] || return 1
-    while IFS= read -r _line || [[ -n "$_line" ]]; do
+    _sess_slurp "$_d/session" || return 2
+    for _line in "${_SESS_LINES[@]}"; do
         [[ "$_line" == *=* ]] || continue
         _k="${_line%%=*}"; _v="${_line#*=}"
         [[ "$_k" =~ ^[a-z_]+$ ]] || continue
         _SESS["$_k"]="$_v"
-    done < "$_d/session"
+    done
     [[ "${_SESS[id]:-}" == "$_id" ]] || return 1
     [[ "${_SESS[launcher_pid]:-}" =~ ^[0-9]+$ && "${_SESS[launcher_start]:-}" =~ ^[0-9]+$ \
        && "${_SESS[started]:-}" =~ ^[0-9]+$ ]] || return 1
@@ -4411,7 +4428,7 @@ _sess_read() {
 # 0 live; 1 dead (prune it); 2 another host (leave it); 3 the sandbox's
 # mount namespace changed (ignore it; the owner cleans up).
 _sess_alive() {
-    local _st _np _ni _nst _cur
+    local _st _np="" _ni="" _nst="" _cur
     [[ "${_SESS[host]:-}" == "$(_sess_host)" ]] || return 2
     _st="$(_proc_starttime "${_SESS[launcher_pid]}" 2>/dev/null)" || return 1
     [[ "$_st" == "${_SESS[launcher_start]}" ]] || return 1
@@ -4432,7 +4449,11 @@ _sess_prune_invalid() {
     local _d="$1"
     [[ "${_d##*/}" =~ ^[0-9a-f]{8}$ && -d "$_d" && ! -L "$_d" && -O "$_d" ]] || return 0
     if [[ -n "$(find "$_d" -maxdepth 0 -mmin +10 2>/dev/null)" ]]; then
-        _sess_rm_dir "$_d" || true
+        # Deleting a live session's record is not undoable: look again, in
+        # case the first failure was transient (a stale handle on stat).
+        local _rc=0
+        _sess_read "$_d" || _rc=$?
+        [[ $_rc -ne 1 ]] || _sess_rm_dir "$_d" || true
     fi
     return 0
 }
@@ -4444,14 +4465,19 @@ _sess_prune() {
 }
 
 # _sess_live_ids BASE — print the ids of live sessions, oldest first;
-# dead and unreadable records are pruned on the way.
+# dead and invalid records are pruned on the way. A record that cannot be
+# read may belong to a running session, so it is skipped and kept.
 _sess_live_ids() {
     local _b="$1" _d _rc
     local -a _rows=()
     [[ -d "$_b" && ! -L "$_b" && -O "$_b" ]] || return 0
     for _d in "$_b"/*; do
         [[ -d "$_d" ]] || continue
-        if ! _sess_read "$_d"; then
+        _rc=0; _sess_read "$_d" || _rc=$?
+        if [[ $_rc -eq 2 ]]; then
+            echo "sandbox: note — could not read session record '$_d'; leaving it" >&2
+            continue
+        elif [[ $_rc -ne 0 ]]; then
             _sess_prune_invalid "$_d"
             continue
         fi
@@ -4997,7 +5023,7 @@ EOF
 # sandbox's init (from the guard's handshake file, else by searching the
 # launcher's descendants for the expected mounts; needs _MG_ESC loaded).
 _sess_find_ns_pid() {
-    local _l="$1" _sd="$2" _np _ni _nst _t
+    local _l="$1" _sd="$2" _np="" _ni="" _nst="" _t
     if [[ -f "$_sd/ns" && ! -L "$_sd/ns" ]]; then
         read -r _np _ni _nst < "$_sd/ns" 2>/dev/null || true
         if [[ "$_np" =~ ^[0-9]+$ && "$_ni" =~ ^[0-9]+$ && "$_nst" =~ ^[0-9]+$ ]] \
@@ -5118,7 +5144,7 @@ _sess_reload_run() {
     printf '%s\n' "$_gen" > "$_sd/.state.gen.$$" && mv -f -- "$_sd/.state.gen.$$" "$_sd/state.gen"
 
     # Tell the guard and the chaperon to re-read their host-only files.
-    local _gp _gs _sent=0
+    local _gp="" _gs="" _sent=0
     if [[ -f "$_sd/guard.pid" && ! -L "$_sd/guard.pid" ]]; then
         read -r _gp _gs < "$_sd/guard.pid" 2>/dev/null || true
         if _sess_signal_verified "$_gp" "$_gs" "$_lpid" USR1; then _sent=1; fi

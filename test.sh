@@ -8599,6 +8599,43 @@ else
     fail "LR04b: reload marker / registration" "got: $_lr_out"
 fi
 
+# LR04d. A record that cannot be read (a stale NFS handle, #108) must not
+# end the launcher under `set -u`, and must not be pruned: it may belong
+# to a session running on another host. `read` is made to fail too, which
+# is what killed the launcher.
+_lr_t="$(mktemp -d)"; trap_rm_dir "$_lr_t"
+_lr_out="$(
+    export _SANDBOX_LIB_NO_INIT=1
+    source "$SCRIPT_DIR/sandbox-lib.sh" 2>/dev/null
+    b="$_lr_t/sessions"; d="$b/aaaaaaaa"; mkdir -m 700 "$b" "$d"
+    printf '%s\n' id=aaaaaaaa launcher_pid=1 launcher_start=1 started=1 project=/p \
+        backend=bwrap version=1 host=some-other-host > "$d/session"
+    touch -d "1 hour ago" "$d"
+    ( read() { return 1; }
+      cat() { case "$*" in */session) return 1 ;; esac; command cat "$@"; }
+      rc=0; _sess_read "$d" || rc=$?
+      echo "read rc=$rc"
+      _sess_live_ids "$b" 2>/dev/null
+      [[ -f "$d/session" ]] && echo kept || echo removed
+      _SESS_DIR="$d"; rc=0; _sess_set "x=1" || rc=$?
+      echo "set rc=$rc lines=$(command cat "$d/session" | wc -l | tr -d ' ')" )
+    # One failed read is retried.
+    n="$_lr_t/n"; echo 0 > "$n"
+    cat() { case "$*" in */session) if [[ "$(command cat "$n")" == 0 ]]; then echo 1 > "$n"; return 1; fi ;; esac; command cat "$@"; }
+    rc=0; _sess_read "$d" || rc=$?; echo "retry rc=$rc project=${_SESS[project]:-}"
+    unset -f cat
+    # A record that reads fine but is invalid is still pruned.
+    echo garbage > "$d/session"; touch -d "1 hour ago" "$d"
+    _sess_live_ids "$b"
+    [[ -d "$d" ]] && echo invalid-kept || echo invalid-pruned
+)" 2>&1
+_lr_want=$'read rc=2\nkept\nset rc=1 lines=8\nretry rc=0 project=/p\ninvalid-pruned'
+if [[ "$_lr_out" == "$_lr_want" ]]; then
+    pass "LR04d: an unreadable session record neither ends the launcher nor gets pruned or rewritten"
+else
+    fail "LR04d: unreadable session record" "got: $_lr_out"
+fi
+
 # LR05/LR06 need a real bwrap namespace with unprivileged user namespaces.
 if is_bwrap && command -v python3 >/dev/null 2>&1 && [[ -f "$SCRIPT_DIR/backends/mount-repair.py" ]] \
    && bwrap --ro-bind / / true >/dev/null 2>&1; then
