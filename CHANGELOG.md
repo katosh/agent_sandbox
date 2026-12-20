@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.19.1] - 2026-12-20
+
 ### Fixed
 
 - **Session records left by other hosts are pruned.** A session that ended without cleaning up (a killed job, a rebooted node) left its record for good when the registry is the shared `~/.local/state` fallback, and every later launch read it again. The chaperon now touches its session's record directory hourly, and a launch removes another host's record once it has been untouched for 30 days. A session of an earlier version has no such heartbeat: if it runs on another host for more than 30 days, it can drop out of `sessions` and `reload`; its sandbox restrictions are unaffected.
